@@ -15,6 +15,8 @@ mod local_models;
 mod project_config;
 mod prompt_config;
 mod startup;
+mod startup_target;
+mod subagents;
 mod telemetry_report;
 mod tool_config;
 
@@ -132,38 +134,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%error, "falha ao migrar credenciais Antigravity para o redb");
     }
 
-    let config = match config::from_env(|key| std::env::var(key).ok()) {
-        Ok(cfg) => cfg,
-        Err(err) if antigravity_creds.is_some() => {
-            tracing::debug!(%err, "iniciando via Antigravity salvo sem chave DeepSeek");
-            config::Config {
-                api_key: String::new(),
-                model: std::env::var("TUPI_MODEL")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| tupi_providers::antigravity::DEFAULT_MODEL.to_string()),
-                log_filter: std::env::var("TUPI_LOG")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "warn".to_string()),
-                provider: "antigravity".to_string(),
-            }
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    let _log_guard = init_tracing(&config.log_filter);
-
-    let run_started_at = std::time::Instant::now();
-
-    if let Some(path) = dotenv_path {
-        tracing::debug!(path = %path.display(), "arquivo .env carregado");
-    }
-
+    // A credencial do OpenRouter e as demais conexões vivem no redb: o registry
+    // precisa estar montado antes de resolver a seleção salva.
     let events = EventBus::new(256);
     let mut registry = ProviderRegistry::new();
-    if !config.api_key.is_empty() {
-        deepseek::register_all(&mut registry, &config.api_key);
+    let deepseek_key = std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(key) = deepseek_key.as_deref() {
+        deepseek::register_all(&mut registry, key);
     }
 
     if let Some(creds) = antigravity_creds {
@@ -175,14 +154,48 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (provider, model) = if let Some((saved_provider, saved_model)) =
-        tupi_app::app::App::load_selected_model(&store)
-        && registry.get(&saved_provider).is_some()
-    {
-        (saved_provider, saved_model)
-    } else {
-        (config.provider.clone(), config.model.clone())
-    };
+    // O provedor local não tem credencial: entra no catálogo do `/models` e só
+    // carrega pesos quando for selecionado.
+    #[cfg(feature = "local-mistral")]
+    registry.register(std::sync::Arc::new(
+        tupi_providers::local::LocalProvider::with_base(data_dir(|key| std::env::var(key).ok())),
+    ));
+
+    tupi_app::app::App::sync_connected_providers(&registry, Some(&store));
+
+    let config_result = config::from_env(|key| std::env::var(key).ok());
+    let log_filter = config_result
+        .as_ref()
+        .map(|config| config.log_filter.clone())
+        .unwrap_or_else(|_| {
+            std::env::var("TUPI_LOG")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "warn".to_string())
+        });
+
+    let saved_selection = tupi_app::app::App::load_selected_model(&store);
+    let connected = store.connected_providers().unwrap_or_default();
+    let env_model = std::env::var("TUPI_MODEL")
+        .ok()
+        .or_else(|| std::env::var("DEEPSEEK_MODEL").ok())
+        .filter(|value| !value.trim().is_empty());
+    let target = startup_target::resolve(
+        config_result,
+        saved_selection,
+        &registry.ids(),
+        &connected,
+        env_model.as_deref(),
+    )?;
+    let (provider, model) = (target.provider, target.model);
+
+    let _log_guard = init_tracing(&log_filter);
+
+    let run_started_at = std::time::Instant::now();
+
+    if let Some(path) = dotenv_path {
+        tracing::debug!(path = %path.display(), "arquivo .env carregado");
+    }
 
     let root = tool_root()?;
     let root_label = root.display().to_string();
@@ -212,6 +225,18 @@ async fn main() -> anyhow::Result<()> {
         path = %token::token_path(&root).display(),
         "teto de tokens por resposta do modelo"
     );
+    let repo_thinking = thinking::load_thinking(&root);
+    tracing::debug!(
+        effort = %repo_thinking.effort,
+        path = %thinking::thinking_path(&root).display(),
+        "esforço de raciocínio padrão do repositório"
+    );
+    // A escolha gravada na sessão vence o padrão do arquivo.
+    let session_thinking = store
+        .setting(tupi_app::thinking::THINKING_KEY)
+        .ok()
+        .flatten()
+        .is_some();
     let tool_limits = tool_config::load_tools(&root);
     tracing::debug!(
         max_tool_steps = tool_limits.max_tool_steps,
@@ -362,6 +387,18 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tool_options.generator = None;
     }
+    // O d1 não tem consumidor ainda: sobe em background para ficar pronto no
+    // slot global, sem travar o boot nem falhar a sessão se o modelo faltar.
+    #[cfg(feature = "local-mistral")]
+    if config::decider_enabled(std::env::var("TUPI_D1").ok().as_deref()) {
+        let base = data_dir(|key| std::env::var(key).ok());
+        tokio::spawn(async move {
+            match tupi_providers::decider::warm(&base, &tupi_infer::HttpFetcher).await {
+                Ok(()) => tracing::info!("d1 pronto"),
+                Err(error) => tracing::warn!(%error, "d1 indisponível"),
+            }
+        });
+    }
     let docs_embedder = tool_options.embedder.clone();
     let docs_generator = tool_options.generator.clone();
     let docs_agent: Option<tupi_app::sdd_run::DocsAgentFactory> = if docs_folders.is_empty() {
@@ -407,12 +444,19 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let delegates = subagents::load(
+        &root,
+        &data_dir(|key| std::env::var(key).ok()),
+        mode_cell.clone(),
+        tool_options.generator.clone(),
+    );
     tupi_tools::register_exposed_with(
         root.clone(),
         &mut tools,
         tool_limits.exposure(),
         tool_options,
     );
+    let tools = tupi_tools::subagents::coordinator_tools(tools, delegates.clone());
 
     let tool_names: Vec<String> = tools.specs().iter().map(|spec| spec.name.clone()).collect();
     let workflow_names: Vec<String> = available
@@ -439,7 +483,7 @@ async fn main() -> anyhow::Result<()> {
             state_dir: state_label,
             telemetry_path,
             telemetry_shell_path,
-            log_filter: config.log_filter.clone(),
+            log_filter: log_filter.clone(),
             max_tokens: tokens.max_tokens as usize,
             max_tool_steps: tool_limits.max_tool_steps,
             context_budget: resolved_context.budget,
@@ -464,6 +508,7 @@ async fn main() -> anyhow::Result<()> {
         tools,
         prefix,
     )
+    .with_subagents(delegates)
     .with_telemetry(telemetry.clone())
     .with_max_tokens(tokens.max_tokens as usize)
     .with_max_tool_steps(tool_limits.max_tool_steps)
@@ -479,6 +524,11 @@ async fn main() -> anyhow::Result<()> {
         })
     })
     .with_debug_dir(debug_dir);
+    let app = if session_thinking {
+        app
+    } else {
+        app.with_thinking(repo_thinking.effort)
+    };
     let app = app
         .with_repo_key(repo_key)
         .with_mode_cell(mode_cell)
@@ -722,7 +772,7 @@ mod tests {
         );
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prefix-floor.txt");
         let _ = std::fs::write(&out, &report);
-        panic!("prefixo: {report}");
+        eprintln!("prefixo: {report}");
         assert_eq!(
             prefix_tokens > 0,
             !prefix.is_empty(),
@@ -801,6 +851,7 @@ mod tests {
     }
 }
 mod token;
+mod thinking;
 
 /// Opções de linha de comando do binário.
 #[derive(Debug, Default, PartialEq, Eq)]

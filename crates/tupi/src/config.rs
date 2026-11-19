@@ -30,9 +30,11 @@ pub enum ConfigError {
 
 /// Provedores que autenticam por assinatura (OAuth) e por isso não exigem
 /// `DEEPSEEK_API_KEY`; cada um tem o próprio modelo padrão.
-fn subscription_default_model(provider: &str) -> Option<&'static str> {
+pub(crate) fn default_model(provider: &str) -> Option<&'static str> {
     match provider {
+        "local" => Some("lfm3"),
         tupi_providers::openai_plan::PROVIDER_ID => Some(DEFAULT_OPENAI_PLAN_MODEL),
+        tupi_providers::openrouter::PROVIDER_ID => Some(tupi_providers::openrouter::DEFAULT_MODEL),
         "antigravity" => Some(DEFAULT_ANTIGRAVITY_MODEL),
         _ => None,
     }
@@ -46,7 +48,7 @@ where
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
 
-    let (api_key, default_model) = match subscription_default_model(&provider) {
+    let (api_key, default_model) = match default_model(&provider) {
         Some(default_model) => (get(KEY).unwrap_or_default(), default_model),
         None => {
             let key = get(KEY)
@@ -76,6 +78,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_provider_needs_no_remote_api_key() {
+        let config = from_env(|key| (key == PROVIDER).then(|| "local".to_string())).unwrap();
+        assert_eq!(config.provider, "local");
+        assert_eq!(config.model, "lfm3");
+        assert!(config.api_key.is_empty());
+    }
 
     #[test]
     fn missing_key_names_the_variable() {
@@ -136,6 +146,29 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_boots_without_deepseek_key() {
+        let config = from_env(|key| match key {
+            PROVIDER => Some("openrouter".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.provider, "openrouter");
+        assert_eq!(config.model, "openrouter/auto");
+        assert!(config.api_key.is_empty());
+    }
+
+    #[test]
+    fn openrouter_model_can_be_overridden() {
+        let config = from_env(|key| match key {
+            PROVIDER => Some("openrouter".to_string()),
+            TUPI_MODEL => Some("anthropic/claude-3.5-sonnet".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.model, "anthropic/claude-3.5-sonnet");
+    }
+
+    #[test]
     fn deepseek_still_requires_the_key() {
         for provider in ["deepseek", "outro"] {
             let error = from_env(|key| (key == PROVIDER).then(|| provider.to_string()))
@@ -181,8 +214,8 @@ mod tests {
     }
     #[test]
     fn summaries_are_enabled_unless_explicitly_off() {
-        assert!(super::summaries_enabled(None));
-        assert!(super::summaries_enabled(Some("auto")));
+        assert_eq!(super::summaries_enabled(None), super::LOCAL_MODELS);
+        assert_eq!(super::summaries_enabled(Some("auto")), super::LOCAL_MODELS);
         assert!(!super::summaries_enabled(Some("off")));
         assert!(!super::summaries_enabled(Some("0")));
     }
@@ -332,7 +365,7 @@ mod context_tests {
 
 #[test]
 fn local_embedding_is_needed_for_space_even_without_docs() {
-    assert!(local_embedding_enabled(true, &[], None));
+    assert_eq!(local_embedding_enabled(true, &[], None), LOCAL_MODELS);
     assert!(!local_embedding_enabled(false, &[], None));
     assert!(!local_embedding_enabled(true, &[], Some("off")));
 }
@@ -344,9 +377,26 @@ fn download_follows_the_enabled_consumers() {
     assert!(!should_download(false, false));
 }
 
+#[test]
+fn the_decider_is_on_by_default_and_obeys_the_escape() {
+    assert_eq!(decider_enabled(None), MISTRAL);
+    assert_eq!(decider_enabled(Some("auto")), MISTRAL);
+    assert!(!decider_enabled(Some("off")));
+    assert!(!decider_enabled(Some("0")));
+    assert!(!decider_enabled(Some("false")));
+}
+
 /// Autoriza baixar o GGUF: docs mantêm o legado; space exige a flag.
 /// A IA local so existe quando a feature `local-models` entrou no build.
 pub const LOCAL_MODELS: bool = cfg!(feature = "local-models");
+
+/// O decisor d1 só existe quando o mistral.rs entrou no build.
+pub const MISTRAL: bool = cfg!(feature = "local-mistral");
+
+/// O d1 sobe por padrão; a variável só serve para desligar.
+pub fn decider_enabled(value: Option<&str>) -> bool {
+    MISTRAL && !matches!(value.map(str::trim), Some("off" | "0" | "false"))
+}
 
 pub fn should_download(docs: bool, space: bool) -> bool {
     // O consentimento é a feature de build (`local-models`), não uma variável
