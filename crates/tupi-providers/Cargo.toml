@@ -10,13 +10,22 @@ tupi-kernel.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 futures-util.workspace = true
+indexmap = "2"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio-stream.workspace = true
 tracing.workspace = true
+tupi-infer.workspace = true
+mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", rev = "fb4cdc3730dc64b366724e7637a205a8b7747499", optional = true }
+
+[features]
+local-mistral = ["dep:mistralrs"]
+local-mistral-cuda = ["local-mistral", "mistralrs/cuda"]
+local-mistral-metal = ["local-mistral", "mistralrs/metal"]
 
 [dev-dependencies]
 tempfile.workspace = true
