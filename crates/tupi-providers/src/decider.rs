@@ -284,6 +284,50 @@ mod tests {
         assert!(matches!(result, Err(DecideError::Inference(_))), "{result:?}");
     }
 
+    #[tokio::test]
+    #[ignore = "baixa/carrega ~1,3 GB; só roda com os GGUF no cache"]
+    async fn d1_answers_real_questions() {
+        let base = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".tupi");
+        if !tupi_infer::download::decider_model_path(&base).exists()
+            || !tupi_infer::download::decider_projector_path(&base).exists()
+        {
+            eprintln!("d1 ausente no cache; smoke não rodou");
+            return;
+        }
+        warm(&base, &tupi_infer::HttpFetcher)
+            .await
+            .expect("d1 carrega");
+        let decider = slot().get().expect("slot preenchido");
+        let answers = decider
+            .decide(
+                "O cliente pediu ajuda urgente.",
+                &[
+                    Question::Noul {
+                        prompt: "É urgente?".into(),
+                    },
+                    Question::Choice {
+                        prompt: "Qual o tom?".into(),
+                        options: vec![
+                            ChoiceOption::new("calmo", "pedido tranquilo"),
+                            ChoiceOption::new("urgente", "pedido com prazo"),
+                        ],
+                    },
+                    Question::Score {
+                        prompt: "Qual o risco?".into(),
+                        levels: vec!["baixo".into(), "médio".into(), "alto".into()],
+                    },
+                ],
+            )
+            .expect("d1 responde");
+        assert_eq!(answers.len(), 3);
+        for answer in answers {
+            assert!(
+                (0.0..=1.0).contains(&answer.confidence()),
+                "{answer:?}"
+            );
+        }
+    }
+
     #[test]
     fn noul_and_choice_become_typed_questions_in_order() {
         let questions = vec![

@@ -1,57 +1,79 @@
-# Modelo de decisão `d1` — artefato e custo
+# Modelo de decisão `d1` — residente no `mistral.rs`
 
 O `d1` (LiquidAI `d1-2B`) é o modelo local de decisão: responde em **um único
-forward pass** (`noul`, `choice`, `score`), sem gerar tokens. Por isso ele não
-é `Generator` nem `Embedder` e não é consumido nesta entrega — nenhuma tool,
-prompt ou fluxo de documentação muda de comportamento. O que existe é a
-metadata verificada e o download sob demanda em `tupi-infer`
-(`crates/tupi-infer/src/lib.rs:53-56`, `download.rs:65-70`).
+forward pass** (`noul`, `choice`, `score`), sem gerar tokens. Ele não é
+`Generator` nem `Embedder`; o contrato é `tupi_kernel::decide::Decider`
+(`crates/tupi-kernel/src/decide.rs:99`), e **nenhum fluxo o consome ainda** —
+esta entrega deixa o modelo pronto, não plugado.
 
-## Artefato canônico
+## Como entra
 
-| Campo | Valor |
-|---|---|
-| Repositório | `LiquidAI/d1-2B-GGUF` |
-| Arquivo | `d1-2B-Q4_K_M.gguf` |
-| Quantização | Q4_K_M |
-| Tamanho | 1.099.629.888 bytes (~1,1 GB; ~1,02 GiB) |
-| SHA-256 | `adca5789ad30ae6027e8e936749bb9f19673097492ab26fa1c5b69643ca50b4b` |
-| Destino local | `~/.tupi/models/LiquidAI/d1-2B-GGUF/d1-2B-Q4_K_M.gguf` |
+- `crates/tupi-providers/src/decider.rs` (feature `local-mistral`) implementa
+  `Decider` sobre `send_decision_request` do `mistral.rs`. A recarga do motor
+  fica numa thread própria (`tupi-d1`), então o `decide()` síncrono funciona de
+  qualquer contexto.
+- O slot é de processo: `tupi_providers::decider::slot()` devolve o
+  `DeciderSlot`; `slot().get()` é `None` até a carga terminar.
+- No boot, `crates/tupi/src/main.rs` dispara `decider::warm` em background
+  quando o build tem `local-mistral` e `TUPI_D1` não está desligado. O boot não
+  espera: o slot passa de vazio a pronto, e falha de download/carga só gera
+  `warn`.
+- `TUPI_D1=off` (ou `0`/`false`) desliga o aquecimento; ausente, liga.
+  `crates/tupi/src/config.rs` (`decider_enabled`) é o gate.
 
-O destino é `models_dir(base, repo)` (`crates/tupi-infer/src/cache.rs:3-5`):
-`base/models/<repo>/<arquivo>`, com `base = ~/.tupi` — o mesmo layout dos
-outros modelos locais.
+## Artefatos
 
-## Download sob demanda
+O loader do `mistral.rs` exige o projector junto dos pesos
+(`crates/tupi-infer/src/download.rs`); o SHA-256 e o tamanho dos dois são
+conferidos antes de abrir.
 
-O GGUF **nunca** é baixado no startup. Ele só aparece quando alguém chama
-`ensure_decider_model(base, fetcher)`:
+| Campo | Pesos | Projector |
+|---|---|---|
+| Repositório | `LiquidAI/d1-2B-GGUF` | `LiquidAI/d1-2B-GGUF` |
+| Arquivo | `d1-2B-Q4_K_M.gguf` | `mmproj-d1-2B-Q8_0.gguf` |
+| Tamanho | 1.099.629.888 bytes | 203.031.584 bytes |
+| SHA-256 | `adca5789ad30ae6027e8e936749bb9f19673097492ab26fa1c5b69643ca50b4b` | `62cc6d74fd1e5b1d6b48518566bf4c0cfd2468079a0c096ea323b74eed01e0d1` |
 
-1. se o arquivo já existe e o SHA-256 confere, o caminho é devolvido sem rede;
-2. senão, o download vai para `<arquivo>.part`
-   (`https://huggingface.co/<repo>/resolve/main/<arquivo>`);
-3. o tamanho exato é conferido (falha → `InferError::Size`, `.part` removido);
-4. o SHA-256 é conferido (falha → `InferError::Checksum`, `.part` removido);
-5. só depois o `.part` é renomeado para o nome final.
+Destino: `~/.tupi/models/LiquidAI/d1-2B-GGUF/`. O download grava `.part`,
+confere tamanho e SHA-256 e só então renomeia; arquivo presente com hash
+divergente é apagado e baixado de novo.
 
-Um download rejeitado não deixa arquivo parcial com o nome canônico, e um
-arquivo presente mas com hash divergente é apagado e baixado de novo. A
-lógica é a mesma de `ensure_model` (`crates/tupi-infer/src/download.rs:72-103`)
-usada pelo embedder e pelo gerador.
+## Mapeamento
+
+| Contrato | `mistral.rs` | volta |
+|---|---|---|
+| `Noul { prompt }` | `DecisionQuestion::Noul` | `value = noul >= 0.5`, confiança = `max(noul, 1-noul)` |
+| `Choice { prompt, options }` | `DecisionQuestion::Choice`, `multiple = false` | id vencedor + confiança; sem escolha na resposta vira `Unsupported` |
+| `Score { prompt, levels }` | `DecisionQuestion::Score` | nível = argmax das probabilidades, confiança = maior |
+
+Estado chega como texto (`DecisionRequest::new(Value::String(state))`).
+`choice` sem opções e `score` com menos de dois níveis são recusados antes de
+chamar o modelo.
 
 ## Custo e limites
 
-- **Disco**: ~1,1 GB por instalação que baixar o decisor; nada é baixado se
-  ninguém chamar `ensure_decider_model`.
-- **Rede**: uma transferência completa de ~1,1 GB na primeira vez; depois, só a
-  leitura do arquivo para verificar o hash.
-- **Build**: o `d1` não muda o binário — `local-models` continua opcional e o
-  llama.cpp do nosso fork sobe em CPU por padrão (GPU só sob feature).
-- **Batch**: uma questão inteira precisa caber num batch (`-b 8192`), o que
-  exige `n_ctx`/batch maior que o dos carregamentos atuais — 2048 fixo em
-  `llama.rs:37-51` e `llama_generate.rs:39-44`; o ajuste vive no carregador do
-  decisor, não nos dois carregamentos existentes.
+- **Memória**: ~1,3 GB residentes (1,02 GiB de pesos + 194 MiB de projector)
+  enquanto a sessão durar, mesmo sem consulta.
+- **Rede**: ~1,3 GB no primeiro boot que aquecer o d1; depois só a leitura para
+  conferir o hash.
+- **Janela**: `max_model_len = 8192` (`CONTEXT_TOKENS`); a questão inteira
+  precisa caber num batch — acima disso a carga/consulta falha, não trunca.
+- **Sem consumidor e sem roteamento**: nenhuma tool, prompt ou modo consulta o
+  d1; a escolha de modelo em `/models` continua manual e o d1 não aparece lá
+  (não é modelo de conversa).
+- **Qualidade**: 2B Q4 em CPU não substitui o modelo remoto; a decisão é
+  calibrada pelo modelo, não medida contra gabarito neste repositório.
 
-O teste de download usa `StubFetcher` (`download.rs:124-215`): nenhuma suíte
-toca a rede nem exige o GGUF em disco. O smoke real só roda quando o arquivo já
-está presente.
+## Prova de prontidão
+
+`crates/tupi-providers` tem um teste `#[ignore]` que carrega o d1 do cache e
+responde uma questão de cada tipo:
+
+```bash
+cargo test -p tupi-providers --features local-mistral d1_answers_real_questions -- --ignored --nocapture
+```
+
+Sem os dois GGUF no cache, o teste avisa e passa sem carregar — a suíte nunca
+baixa o modelo. A execução real de referência (2026-11-18) baixou os dois
+arquivos, conferiu os SHA-256 acima, carregou o motor e devolveu as três
+respostas com confiança em `0.0..=1.0`.

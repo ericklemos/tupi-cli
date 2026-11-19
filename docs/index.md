@@ -1,4 +1,3 @@
-## docs/index.md
 # Documentação do projeto
 
 ## Filosofia
@@ -16,6 +15,10 @@
 
 ## Provedores
 
+- [Provedor `openrouter`](features/openrouter.md) — chave por
+  `/connect openrouter <api-key>` validada em `GET /key` e guardada no redb,
+  catálogo `GET /models`, busca no modal, `reasoning.effort`
+  (`off → none`) e erro no meio do stream com HTTP 200.
 - [Provedor `openai-plan`](features/openai-plan.md) — assinatura ChatGPT via
   OAuth PKCE público na Responses API, credenciais no redb com refresh
   automático, catálogo fixo com `gpt-5.2-codex` e todas as constantes de rede
@@ -28,6 +31,11 @@
   (`symbol`, `skeleton`, `lines`, `text`, `semantic`, `graph`) com um orçamento,
   cap por item, corte anunciado, erro por item e dedupe por ledger; fundiu
   `read_many` e `search` e cortou o schema para 4.468 tokens no núcleo.
+- [Diagnóstico e próximo passo](features/diagnosticos-e-proximo-passo.md) — toda
+  recusa separa política, entrada malformada, indisponibilidade e ausência real:
+  falha de teste vem primeiro em `exec`/`test_many`, `patch` distingue sintaxe de
+  conflito, `map` não chama diretório sem código de vazio, busca sem hit se separa
+  de provedor mudo, e o bloqueio por modo ensina a retomada.
 - [Verificação da escrita](features/verify.md) — comando do verificador do repo
   declarado por glob em `configs/verify.ron` (primeira regra que casa vence,
   caminho sem regra é no-op, falha é recusa com comando e saída) e âncora viva
@@ -52,15 +60,23 @@
 
 ## Modelos locais
 
-- [Modelo de decisão `d1`](features/d1-decider.md) — artefato canônico
-  (Q4_K_M, 1.099.629.888 bytes, SHA-256 e destino), download sob demanda por
-  `ensure_decider_model` e custo de disco/rede; nada o consome ainda.
+- [Provedor local `lfm3`](features/local-provider.md) — `local/lfm3` no
+  `/models` via `mistral.rs` no processo, download conferido por SHA-256 e
+  escolha do GGUF pela memória disponível; sem chave de API.
+- [Modelo de decisão `d1`](features/d1-decider.md) — pesos + projector no
+  `mistral.rs`, residente no `DeciderSlot` desde o boot, ~1,3 GB e
+  `TUPI_D1=off` para desligar; ainda sem consumidor.
 
 ## Interface (TUI)
 
 - [Uso das ferramentas na TUI](features/tui-tool-usage.md) — linha viva por tool
   (spinner, duração, glifo por categoria), agrupamento por turno e sub-chamadas de
   `pipeline` indentadas.
+- [Esforço de raciocínio](features/thinking-mode.md) — `/effort <nível>` e
+  `ctrl+t` movem a escada `auto|off|low|medium|high|xhigh` na sessão; o nível vai
+  no `ChatRequest` até o campo que cada provider aceita (`thinkingBudget`,
+  `reasoning_effort`, `reasoning.effort`), `auto` omite tudo e o rodapé mostra o
+  degrau atual.
 
 ## Performance
 
@@ -127,6 +143,15 @@
   reusa o `reqwest` já pinado (e já linkado via `tupi-providers`), dirigido por
   um runtime `current_thread` por conexão: nenhum crate novo, nenhuma feature a
   mais no pin e `Tool::call` continua síncrona.
+- [ADR 0010 (pendente)](decisions/0010-pendente-sonda-de-runtime-e-modelo.md) —
+  sonda nativa de runtime externo (Colab) e de modelo gerenciado: o que exigiria
+  decisão e as alternativas em uso até lá (`env` + verificação manual, recusa que
+  ensina a tool equivalente).
+- [ADR 0011](decisions/0011-esforco-de-raciocinio-por-sessao.md) — o esforço de
+  raciocínio vira escada de domínio (`auto|off|low|medium|high|xhigh`) que viaja
+  no `ChatRequest` até o campo que cada provider aceita; `auto` mantém o custo e
+  o tier do nome, `off` desliga de fato no Antigravity, e o piso de 64k do Claude
+  segue valendo.
 
 ## Regras
 
