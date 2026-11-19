@@ -54,6 +54,10 @@ pub const D1_REPO: &str = "LiquidAI/d1-2B-GGUF";
 pub const D1_FILE: &str = "d1-2B-Q4_K_M.gguf";
 pub const D1_SHA256: &str = "adca5789ad30ae6027e8e936749bb9f19673097492ab26fa1c5b69643ca50b4b";
 pub const D1_BYTES: u64 = 1_099_629_888;
+/// Projector exigido pelo loader de decisão do mistral.rs (`--mmproj`).
+pub const D1_MMPROJ_FILE: &str = "mmproj-d1-2B-Q8_0.gguf";
+pub const D1_MMPROJ_SHA256: &str = "62cc6d74fd1e5b1d6b48518566bf4c0cfd2468079a0c096ea323b74eed01e0d1";
+pub const D1_MMPROJ_BYTES: u64 = 203_031_584;
 
 #[cfg(test)]
 mod tests {

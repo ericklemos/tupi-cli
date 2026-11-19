@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    D1_BYTES, D1_FILE, D1_REPO, D1_SHA256, EMBEDDING_BYTES, EMBEDDING_FILE, EMBEDDING_REPO,
-    EMBEDDING_SHA256, InferError, LFM3_BYTES, LFM3_FILE, LFM3_REPO, LFM3_SHA256, models_dir,
+    D1_BYTES, D1_FILE, D1_MMPROJ_BYTES, D1_MMPROJ_FILE, D1_MMPROJ_SHA256, D1_REPO, D1_SHA256,
+    EMBEDDING_BYTES, EMBEDDING_FILE, EMBEDDING_REPO, EMBEDDING_SHA256, InferError, LFM3_BYTES,
+    LFM3_FILE, LFM3_REPO, LFM3_SHA256, models_dir,
 };
 
 #[async_trait]
@@ -40,6 +41,10 @@ pub fn decider_model_path(base: &Path) -> PathBuf {
     models_dir(base, D1_REPO).join(D1_FILE)
 }
 
+pub fn decider_projector_path(base: &Path) -> PathBuf {
+    models_dir(base, D1_REPO).join(D1_MMPROJ_FILE)
+}
+
 pub async fn ensure_embedding_model(
     base: &Path,
     fetcher: &dyn Fetcher,
@@ -67,6 +72,21 @@ pub async fn ensure_decider_model(
     fetcher: &dyn Fetcher,
 ) -> Result<PathBuf, InferError> {
     ensure_model(base, D1_REPO, D1_FILE, D1_SHA256, D1_BYTES, fetcher).await
+}
+
+pub async fn ensure_decider_projector(
+    base: &Path,
+    fetcher: &dyn Fetcher,
+) -> Result<PathBuf, InferError> {
+    ensure_model(
+        base,
+        D1_REPO,
+        D1_MMPROJ_FILE,
+        D1_MMPROJ_SHA256,
+        D1_MMPROJ_BYTES,
+        fetcher,
+    )
+    .await
 }
 
 pub async fn ensure_model(
@@ -211,5 +231,38 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert!(leftovers.is_empty(), "sobrou {leftovers:?}");
+    }
+
+    #[test]
+    fn the_decider_projector_path_is_the_verified_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("models").join(D1_REPO).join(D1_MMPROJ_FILE);
+        assert_eq!(decider_projector_path(dir.path()), expected);
+    }
+
+    #[tokio::test]
+    async fn the_decider_projector_download_requests_the_verified_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = RecordingFetcher {
+            bytes: b"errado".to_vec(),
+            reported: D1_MMPROJ_BYTES,
+            urls: std::sync::Mutex::new(Vec::new()),
+        };
+        let result = ensure_decider_projector(dir.path(), &fetcher).await;
+        assert!(matches!(result, Err(InferError::Checksum)), "{result:?}");
+        let url = fetcher.urls.lock().unwrap().clone();
+        assert_eq!(url.len(), 1);
+        assert_eq!(
+            url[0],
+            "https://huggingface.co/LiquidAI/d1-2B-GGUF/resolve/main/mmproj-d1-2B-Q8_0.gguf"
+        );
+        assert!(!decider_projector_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn d1_projector_metadata_matches_the_verified_gguf() {
+        assert_eq!(D1_MMPROJ_BYTES, 203_031_584);
+        assert_eq!(D1_MMPROJ_SHA256.len(), 64);
+        assert!(D1_MMPROJ_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
