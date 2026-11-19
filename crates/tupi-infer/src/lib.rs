@@ -13,7 +13,8 @@ pub mod llama_generate;
 
 pub use cache::models_dir;
 pub use download::{
-    Fetcher, HttpFetcher, ensure_embedding_model, ensure_generation_model, ensure_model,
+    Fetcher, HttpFetcher, ensure_decider_model, ensure_decider_projector, ensure_embedding_model,
+    ensure_generation_model, ensure_model,
 };
 #[cfg(feature = "local-models")]
 pub use llama::LlamaEmbedder;
