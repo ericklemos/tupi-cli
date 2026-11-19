@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tupi_domain::RequestId;
+use tupi_domain::{RequestId, ThinkingMode};
 
 use crate::CommandError;
 
@@ -62,9 +62,11 @@ pub enum Command {
     },
     /// `/new`: descarta o histórico e recomeça a conversa do zero.
     NewSession,
-    /// `/connect <provedor>`: inicia o fluxo de conexão/login do provedor.
+    /// `/connect <provedor> [chave]`: inicia o fluxo de conexão/login do
+    /// provedor. `api_key` só é usada por provedores que autenticam por chave.
     Connect {
         provider: String,
+        api_key: Option<String>,
     },
     /// `/memory ...`: audita e cura a memória do repositório.
     Memory {
@@ -85,6 +87,15 @@ pub enum Command {
     DeleteSession {
         id: String,
     },
+    /// `/effort <modo>`: fixa o esforço de raciocínio da sessão.
+    ///
+    /// O nível vale a partir do próximo passo do turno: o laço de passos lê o
+    /// valor aplicado na hora de montar o `ChatRequest`, não captura antes.
+    SetThinking {
+        mode: ThinkingMode,
+    },
+    /// `ctrl+t`: avança um degrau na escada e volta ao começo depois de `xhigh`.
+    CycleThinking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +149,11 @@ pub enum CommandOutcome {
     SessionDeleted {
         id: String,
         found: bool,
+    },
+    /// O esforço de raciocínio da sessão passou a ser este; a TUI usa para o
+    /// rodapé e o app persiste o mesmo valor em redb.
+    ThinkingChanged {
+        mode: ThinkingMode,
     },
     Noop,
 }
@@ -230,5 +246,48 @@ mod tests {
             id: "x".into(),
             found: false,
         };
+    }
+
+    struct Echo;
+
+    #[async_trait]
+    impl CommandHandler for Echo {
+        async fn handle(&self, command: Command) -> Result<CommandOutcome, CommandError> {
+            match command {
+                // O handler devolve o nível já aplicado: a TUI desenha o que
+                // veio no outcome, não o que ela pediu.
+                Command::SetThinking { mode } => Ok(CommandOutcome::ThinkingChanged { mode }),
+                Command::CycleThinking => Ok(CommandOutcome::ThinkingChanged {
+                    mode: ThinkingMode::Medium,
+                }),
+                _ => Ok(CommandOutcome::Noop),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn effort_commands_come_back_with_the_applied_level() {
+        let bus = CommandBus::new(Arc::new(Echo));
+
+        let outcome = bus
+            .dispatch(Command::SetThinking {
+                mode: ThinkingMode::High,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            CommandOutcome::ThinkingChanged {
+                mode: ThinkingMode::High
+            }
+        );
+
+        let outcome = bus.dispatch(Command::CycleThinking).await.unwrap();
+        assert_eq!(
+            outcome,
+            CommandOutcome::ThinkingChanged {
+                mode: ThinkingMode::Medium
+            }
+        );
     }
 }

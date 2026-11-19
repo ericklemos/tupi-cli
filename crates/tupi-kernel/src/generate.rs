@@ -16,6 +16,15 @@ pub enum GenerateError {
     Unavailable(String),
     #[error("falha na geração: {0}")]
     Inference(String),
+    /// Saída incompleta. O texto não pode ser usado como edição.
+    #[error(
+        "motor encerrou por limite de tokens ({reason}); limite de saída de {max_tokens} tokens ou janela de contexto atingida"
+    )]
+    Truncated {
+        reason: String,
+        max_tokens: usize,
+        text: String,
+    },
 }
 
 /// Slot compartilhado: o load em background preenche, a tool lê.

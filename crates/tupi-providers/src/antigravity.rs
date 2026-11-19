@@ -479,17 +479,24 @@ pub fn build_body(request: &ChatRequest, project_id: &str) -> Value {
     // Claude: o piso de saida cobre o orcamento de thinking mesmo quando o
     // chamador pede um `max_tokens` menor (ou nao pede nada).
     let requested_max_tokens = request.max_tokens.and_then(|tokens| u64::try_from(tokens).ok());
-    if let Some(max_tokens) =
+    let output_tokens = if request.strict_max_tokens {
+        requested_max_tokens
+    } else {
         crate::antigravity_thinking::claude_output_tokens(&request.model, requested_max_tokens)
-    {
+    };
+    if let Some(max_tokens) = output_tokens {
         generation_config.insert("maxOutputTokens".to_string(), json!(max_tokens));
     }
-    if let Some(tier) = crate::antigravity_thinking::resolve_thinking_tier(&request.model) {
+    // O esforco explicito da sessao vence o tier embutido no nome do modelo;
+    // `auto` mantem o tier do nome e `off` remove o thinkingConfig.
+    if let Some(budget) =
+        crate::antigravity_thinking::resolve_thinking_budget(&request.model, request.thinking)
+    {
         generation_config.insert(
             "thinkingConfig".to_string(),
             json!({
                 "includeThoughts": true,
-                "thinkingBudget": tier.budget_tokens(),
+                "thinkingBudget": budget,
             }),
         );
     }
@@ -545,6 +552,7 @@ pub fn build_body(request: &ChatRequest, project_id: &str) -> Value {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AntigravityChunk {
     pub text: Option<String>,
+    pub finish_reason: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub prompt_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
@@ -697,6 +705,12 @@ pub fn extract_chunk(payload: &str) -> Result<AntigravityChunk, ProviderError> {
 
     if let Some(candidates) = response.get("candidates").and_then(Value::as_array) {
         for candidate in candidates {
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                chunk.finish_reason = Some(match reason {
+                    "MAX_TOKENS" => "length".to_owned(),
+                    _ => reason.to_ascii_lowercase(),
+                });
+            }
             if let Some(parts) = candidate
                 .get("content")
                 .and_then(|c| c.get("parts"))
@@ -1074,6 +1088,7 @@ struct StreamState {
     ready_events: VecDeque<ProviderEvent>,
     accumulated_calls: Vec<ToolCall>,
     last_usage: Option<(Option<u64>, Option<u64>, Option<u64>)>,
+    finish_reason: Option<String>,
     started: bool,
     done: bool,
     failed: bool,
@@ -1366,6 +1381,7 @@ impl Provider for AntigravityProvider {
             ready_events: VecDeque::new(),
             accumulated_calls: Vec::new(),
             last_usage: None,
+            finish_reason: None,
             started: false,
             done: false,
             failed: false,
@@ -1413,9 +1429,12 @@ impl Provider for AntigravityProvider {
                             if !chunk.tool_calls.is_empty() {
                                 state.accumulated_calls.extend(chunk.tool_calls);
                             }
-                            if let Some(text) = chunk.text {
-                                state.ready_events.push_back(ProviderEvent::Text(text));
-                            }
+                             if let Some(text) = chunk.text {
+                                 state.ready_events.push_back(ProviderEvent::Text(text));
+                             }
+                             if let Some(reason) = chunk.finish_reason {
+                                 state.finish_reason = Some(reason);
+                             }
                             if chunk.prompt_tokens.is_some()
                                 || chunk.cached_tokens.is_some()
                                 || chunk.completion_tokens.is_some()
@@ -1455,10 +1474,13 @@ impl Provider for AntigravityProvider {
                             state,
                         ));
                     }
-                    if !state.accumulated_calls.is_empty() {
-                        let calls = std::mem::take(&mut state.accumulated_calls);
-                        return Some((Ok(ProviderEvent::ToolCalls(calls)), state));
-                    }
+                     if !state.accumulated_calls.is_empty() {
+                         let calls = std::mem::take(&mut state.accumulated_calls);
+                         return Some((Ok(ProviderEvent::ToolCalls(calls)), state));
+                     }
+                     if let Some(reason) = state.finish_reason.take() {
+                         return Some((Ok(ProviderEvent::Finished(reason)), state));
+                     }
                     return None;
                 }
 
@@ -1965,6 +1987,94 @@ mod tests {
                 .as_bool()
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn body_explicit_thinking_wins_over_the_model_name_tier() {
+        use tupi_domain::ThinkingMode;
+
+        let budget = |model: &str, thinking: ThinkingMode| {
+            let request =
+                ChatRequest::new(model, vec![Message::user("oi")]).with_thinking(thinking);
+            let body = build_body(&request, "proj-1");
+            body["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64()
+        };
+
+        // Modelo sem tier: so o esforco da sessao define o orcamento.
+        assert_eq!(budget("gemini-2.5-pro", ThinkingMode::Low), Some(1_024));
+        assert_eq!(budget("gemini-2.5-pro", ThinkingMode::Medium), Some(8_192));
+        assert_eq!(budget("gemini-2.5-pro", ThinkingMode::High), Some(24_576));
+        assert_eq!(budget("gemini-2.5-pro", ThinkingMode::XHigh), Some(32_768));
+
+        // Modelo com tier: o esforco explicito vence o nome, inclusive para baixo.
+        assert_eq!(budget("gemini-3.8-flash-low", ThinkingMode::XHigh), Some(32_768));
+        assert_eq!(budget("gemini-3.8-flash-high", ThinkingMode::Low), Some(1_024));
+        assert_eq!(budget("claude-sonnet-5-5-thinking", ThinkingMode::High), Some(24_576));
+
+        // `off` remove o thinkingConfig; `auto` continua deixando o nome mandar.
+        assert_eq!(budget("gemini-3.8-flash-high", ThinkingMode::Off), None);
+        assert_eq!(budget("gemini-3.8-flash-high", ThinkingMode::Auto), Some(24_576));
+        assert_eq!(budget("gemini-2.5-pro", ThinkingMode::Auto), None);
+
+        // `includeThoughts` acompanha o orcamento explicito em modelo sem tier.
+        let request = ChatRequest::new("gemini-2.5-pro", vec![Message::user("oi")])
+            .with_thinking(ThinkingMode::Medium);
+        let body = build_body(&request, "proj-1");
+        assert!(
+            body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn claude_output_floor_survives_any_explicit_effort() {
+        use tupi_domain::ThinkingMode;
+
+        let max_output = |model: &str, thinking: ThinkingMode, max_tokens: Option<usize>| {
+            let mut request =
+                ChatRequest::new(model, vec![Message::user("oi")]).with_thinking(thinking);
+            if let Some(max_tokens) = max_tokens {
+                request = request.with_max_tokens(max_tokens);
+            }
+            let body = build_body(&request, "proj-1");
+            body["request"]["generationConfig"]["maxOutputTokens"].as_u64()
+        };
+
+        for thinking in [ThinkingMode::Off, ThinkingMode::Low, ThinkingMode::XHigh] {
+            assert_eq!(max_output("claude-sonnet-5-5", thinking, None), Some(64_000));
+            assert_eq!(max_output("claude-sonnet-5-5", thinking, Some(900)), Some(64_000));
+            assert_eq!(
+                max_output("claude-sonnet-5-5", thinking, Some(128_000)),
+                Some(128_000)
+            );
+        }
+        // Fora de Claude o pedido passa intacto.
+        assert_eq!(max_output("gemini-2.5-pro", ThinkingMode::High, Some(900)), Some(900));
+        assert_eq!(max_output("gemini-2.5-pro", ThinkingMode::Off, None), None);
+    }
+
+    #[tokio::test]
+    async fn strict_delegation_budget_and_confirmed_finish_are_forwarded() {
+        let sse = concat!(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base_url, server) = spawn_http_sequence(vec![(200, "text/event-stream", sse)]).await;
+        let provider =
+            AntigravityProvider::new(creds_expiring_at(u64::MAX)).with_base_url(base_url);
+        let stream = provider.stream_chat(
+            ChatRequest::new("antigravity-claude-sonnet-5-5-thinking", vec![Message::user("oi")])
+                .with_strict_max_tokens(384),
+        ).await.unwrap();
+        let events: Vec<_> = stream.map(Result::unwrap).collect().await;
+        assert_eq!(
+            events,
+            [ProviderEvent::Started, ProviderEvent::Text("ok".into()), ProviderEvent::Finished("stop".into())],
+        );
+        let seen = server.await.unwrap();
+        assert!(seen[0].contains("\"maxOutputTokens\":384"));
+        assert!(!seen[0].contains("\"thinkingConfig\""));
     }
 
     #[tokio::test]

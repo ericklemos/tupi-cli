@@ -13,62 +13,127 @@ const CODE_BACKGROUND: Color = Color::Indexed(236);
 const CODE_FOREGROUND: Color = Color::Indexed(252);
 
 /// Styles used for Markdown inside the chat transcript.
-#[derive(Clone, Copy, Debug, Default)]
-struct ChatStyleSheet;
+#[derive(Clone, Copy, Debug)]
+struct ChatStyleSheet {
+    /// `false` quando `NO_COLOR` está setado: a cor vira modificador.
+    colored: bool,
+}
 
-impl StyleSheet for ChatStyleSheet {
-    fn heading(&self, level: u8) -> Style {
-        match level {
-            1 => Style::new()
-                .fg(Color::LightCyan)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            2 => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            3 => Style::new()
-                .fg(Color::LightBlue)
-                .add_modifier(Modifier::BOLD),
-            _ => Style::new()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::ITALIC),
+impl ChatStyleSheet {
+    fn new() -> Self {
+        Self {
+            colored: crate::theme::color_enabled(),
         }
     }
 
+    /// Estilo com cor, ou o equivalente sem cor, conforme o modo do processo.
+    fn pick(&self, colored: Style, plain: Style) -> Style {
+        if self.colored {
+            colored
+        } else {
+            plain
+        }
+    }
+}
+
+impl StyleSheet for ChatStyleSheet {
+    fn heading(&self, level: u8) -> Style {
+        let (colored, plain) = match level {
+            1 => (
+                Style::new()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            ),
+            2 => (
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            3 => (
+                Style::new()
+                    .fg(Color::LightBlue)
+                    .add_modifier(Modifier::BOLD),
+                Style::new().add_modifier(Modifier::BOLD | Modifier::ITALIC),
+            ),
+            _ => (
+                Style::new()
+                    .fg(Color::LightMagenta)
+                    .add_modifier(Modifier::ITALIC),
+                Style::new().add_modifier(Modifier::ITALIC | Modifier::DIM),
+            ),
+        };
+        self.pick(colored, plain)
+    }
+
     fn code(&self) -> Style {
-        Style::new().fg(CODE_FOREGROUND).bg(CODE_BACKGROUND)
+        self.pick(
+            Style::new().fg(CODE_FOREGROUND).bg(CODE_BACKGROUND),
+            Style::new(),
+        )
     }
 
     fn link(&self) -> Style {
-        Style::new()
-            .fg(Color::LightBlue)
-            .add_modifier(Modifier::UNDERLINED)
+        self.pick(
+            Style::new()
+                .fg(Color::LightBlue)
+                .add_modifier(Modifier::UNDERLINED),
+            Style::new().add_modifier(Modifier::UNDERLINED),
+        )
     }
 
     fn blockquote(&self) -> Style {
-        Style::new()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC)
+        self.pick(
+            Style::new()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+            Style::new().add_modifier(Modifier::ITALIC),
+        )
     }
 
-    fn heading_marker(&self, _level: u8) -> &str {
-        ""
+    /// Sem cor, o nível do heading precisa de marcador: H1 e H4 não se
+    /// distinguem só por modificador.
+    fn heading_marker(&self, level: u8) -> &str {
+        if self.colored {
+            return "";
+        }
+        match level {
+            1 => "# ",
+            2 => "## ",
+            3 => "### ",
+            _ => "#### ",
+        }
     }
 
     fn list_marker(&self) -> Style {
-        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        self.pick(
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::new().add_modifier(Modifier::BOLD),
+        )
     }
 
     fn table_header(&self) -> Style {
-        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        self.pick(
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::new().add_modifier(Modifier::BOLD),
+        )
     }
 
     fn table_border(&self) -> Style {
-        Style::new().fg(Color::DarkGray)
+        self.pick(
+            Style::new().fg(Color::DarkGray),
+            Style::new().add_modifier(Modifier::DIM),
+        )
     }
 }
 
 /// Render Markdown into lines that fit `width` columns.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_with(text, width, ChatStyleSheet::new())
+}
+
+fn render_with(text: &str, width: usize, sheet: ChatStyleSheet) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let options = Options::new(ChatStyleSheet)
+    let options = Options::new(sheet)
         .table_width(width.min(u16::MAX as usize) as u16)
         .code_theme(BuiltinCodeTheme::Base16OceanDark);
 
@@ -79,7 +144,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         .map(owned_line)
         .collect::<Vec<_>>();
 
-    decorate_code_blocks(lines, width)
+    decorate_code_blocks(lines, width, sheet)
 }
 
 #[derive(Debug, Default)]
@@ -133,9 +198,16 @@ fn owned_line(line: Line<'_>) -> Line<'static> {
     owned
 }
 
-fn decorate_code_blocks(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
-    let border = Style::new().fg(Color::DarkGray);
-    let code_style = Style::new().fg(CODE_FOREGROUND).bg(CODE_BACKGROUND);
+fn decorate_code_blocks(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    sheet: ChatStyleSheet,
+) -> Vec<Line<'static>> {
+    let border = sheet.pick(
+        Style::new().fg(Color::DarkGray),
+        Style::new().add_modifier(Modifier::DIM),
+    );
+    let code_style = sheet.code();
     let mut rows = Vec::new();
     let mut in_code = false;
 
@@ -409,6 +481,93 @@ mod tests {
         row.spans.iter().map(|span| span.content.as_ref()).collect()
     }
 
+    /// Os testes de cor fixam o modo colorido: `NO_COLOR` no ambiente de quem
+    /// roda a suíte não muda o que eles verificam.
+    fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+        render_with(text, width, ChatStyleSheet { colored: true })
+    }
+
+    /// Luminância relativa WCAG de uma cor, base do contraste medido.
+    fn luminance(color: Color) -> f64 {
+        let (r, g, b) = match color {
+            Color::Rgb(r, g, b) => (f64::from(r), f64::from(g), f64::from(b)),
+            // Rampa de cinza da paleta de 256 cores: `8 + 10 * (level - 232)`.
+            Color::Indexed(level @ 232..=255) => {
+                let gray = 8.0 + 10.0 * f64::from(level - 232);
+                (gray, gray, gray)
+            }
+            other => panic!("cor sem medida de contraste: {other:?}"),
+        };
+        let linear = |channel: f64| {
+            let channel = channel / 255.0;
+            if channel <= 0.039_28 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    /// Razão de contraste WCAG entre dois pares fg/bg (de 1:1 a 21:1).
+    fn contrast(fg: Color, bg: Color) -> f64 {
+        let (fg, bg) = (luminance(fg), luminance(bg));
+        let (light, dark) = if fg > bg { (fg, bg) } else { (bg, fg) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    /// Pinta as linhas num `TestBackend` e devolve o par `(fg, bg)` da célula
+    /// onde `needle` começa: o par que o terminal de fato recebe.
+    fn painted_cell(rows: &[Line<'static>], needle: &str) -> (Color, Color) {
+        let width = rows.iter().map(Line::width).max().unwrap_or(1).max(1) as u16;
+        let height = rows.len().max(1) as u16;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let widget = ratatui::widgets::Paragraph::new(rows.to_vec());
+                frame.render_widget(widget, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 0..height {
+            let text = (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>();
+            if let Some(offset) = text.find(needle) {
+                // Coluna em glifos, não em bytes: a moldura usa `│` e `╭`.
+                let column = text[..offset].chars().count() as u16;
+                let cell = &buffer[(column, y)];
+                return (cell.fg, cell.bg);
+            }
+        }
+        panic!("{needle:?} não pintado no terminal de teste");
+    }
+
+    #[test]
+    fn no_color_swaps_hue_for_modifiers_and_heading_markers() {
+        let text = "# Um\n\n#### Quatro\n\n**forte** e `código`\n\n- item";
+        let rows = render_with(text, 24, ChatStyleSheet { colored: false });
+        let joined = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+
+        // Marcador textual no lugar da cor: H1 e H4 deixam de ser idênticos.
+        assert!(joined.contains("#  Um"), "{joined}");
+        assert!(joined.contains("####  Quatro"), "{joined}");
+        // Nada de cor em nenhum nível da linha.
+        assert!(
+            rows.iter().all(|row| row.style.fg.is_none()
+                && row.spans.iter().all(|span| span.style.fg.is_none())),
+            "sobrou cor sem cor:\n{joined}"
+        );
+        // Ênfase vira modificador.
+        let bold = rows
+            .iter()
+            .flat_map(|row| row.spans.iter())
+            .find(|span| span.content.contains("forte"))
+            .expect("trecho em negrito");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    }
+
     #[test]
     fn headings_are_styled_without_markers() {
         let rows = render("# Título", 30);
@@ -452,6 +611,18 @@ mod tests {
             .expect("linha de código");
         assert_eq!(code.style.bg, Some(CODE_BACKGROUND));
         assert!(rows.iter().all(|row| row.width() <= 30));
+
+        // Par final medido no `TestBackend`: `Indexed(252)` sobre `Indexed(236)`
+        // dá 8.56:1 — acima do piso de 4.5:1 (WCAG AA para texto normal), então
+        // as constantes ficam como estão. O token mais escuro que o tema de
+        // código pinta nesta amostra (`Rgb(180,142,173)`) ainda dá 4.66:1.
+        assert_eq!(code.style.fg, Some(CODE_FOREGROUND));
+        let (token, bg) = painted_cell(&rows, "fn main() {");
+        assert_eq!(bg, CODE_BACKGROUND);
+        let base = contrast(CODE_FOREGROUND, bg);
+        let darkest = contrast(token, bg);
+        assert!(base >= 4.5, "piso do bloco de código: {base:.2}:1");
+        assert!(darkest >= 4.5, "token mais escuro do bloco: {darkest:.2}:1");
     }
 
     #[test]

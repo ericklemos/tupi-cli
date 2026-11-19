@@ -129,3 +129,63 @@ async fn refresh_models_aggregates_multiple_providers() {
         }
     }
 }
+
+#[tokio::test]
+async fn set_model_keeps_the_nested_model_after_the_provider_prefix() {
+    let path = std::env::temp_dir().join(format!(
+        "tupi-openrouter-nested-{}.redb",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let store = Arc::new(tupi_store::Store::open(&path).unwrap());
+
+    let reg = ProviderRegistry::new().with_allowed_models(
+        [(
+            "openrouter".into(),
+            vec!["anthropic/claude-3.5-sonnet:beta".into(), "openrouter/auto".into()],
+        )]
+        .into(),
+    );
+    reg.register(Arc::new(DynamicMockProvider {
+        name: "openrouter".into(),
+        models: Vec::new(),
+    }));
+    let app = App::with_store(
+        reg,
+        "openrouter",
+        String::new(),
+        EventBus::new(8),
+        Some(Arc::clone(&store)),
+    );
+    assert!(app.selected_request_target().is_err());
+
+    for (input, expected) in [
+        (
+            "openrouter/anthropic/claude-3.5-sonnet:beta",
+            "anthropic/claude-3.5-sonnet:beta",
+        ),
+        ("openrouter/openrouter/auto", "openrouter/auto"),
+    ] {
+        app.handle(Command::SetModel {
+            model: input.into(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            store.setting("selected_provider").unwrap().as_deref(),
+            Some("openrouter")
+        );
+        assert_eq!(
+            store.setting("selected_model").unwrap().as_deref(),
+            Some(expected)
+        );
+        let (provider, model) = app.selected_request_target().unwrap();
+        assert_eq!(provider.id(), "openrouter");
+        assert_eq!(model, expected);
+    }
+
+    drop(app);
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}

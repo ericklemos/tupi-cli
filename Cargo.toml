@@ -10,15 +10,13 @@ members = [
     "crates/tupi-store",
     "crates/tupi-tools",
     "crates/tupi-infer",
-    "crates/tupi-transcribe",
     "crates/tupi",
 ]
 
-# O fork próprio do `llama-cpp-sys-2` (llama.cpp v0.8.0+, exigido pelo d1) NÃO
-# é patch daqui: `[patch.crates-io]` é resolvido pelo cargo mesmo com a feature
-# desligada, e um `git = ...` no manifesto quebraria `cargo check -p tupi-infer`
-# sem features. O pin vive em `scripts/infer/llama-cpp-fork.toml` e entra
-# explícito, junto da feature: `cargo --config scripts/infer/llama-cpp-fork.toml`.
+# `llama-cpp-sys-2` vem do crates.io (0.1.161, llama.cpp v0.6.0), sem patch: o
+# único consumidor é o embedder/gerador de `tupi-infer`, que compila nele. O d1
+# — o único que pedia llama.cpp mais novo — roda no `mistral.rs` (candle), fora
+# do caminho do llama.cpp, então não há fork nosso para fixar.
 
 [workspace.package]
 version = "0.1.0"
@@ -35,7 +33,6 @@ tupi-web = { path = "crates/tupi-web" }
 tupi-store = { path = "crates/tupi-store" }
 tupi-tools = { path = "crates/tupi-tools" }
 tupi-infer = { path = "crates/tupi-infer" }
-tupi-transcribe = { path = "crates/tupi-transcribe" }
 
 tokio = { version = "1.40", default-features = false }
 async-trait = "0.1"

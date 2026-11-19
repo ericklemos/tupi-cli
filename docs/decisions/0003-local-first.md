@@ -27,10 +27,12 @@ O que já está implementado hoje são exatamente três slots locais, e nada al�
 - Resumo é do indexador de `docs`
   (`DocsIndex::process_one_summary`, `crates/tupi-tools/src/tools/docs/index.rs:523-584`),
   que grava a linha saneada no índice e descarta o resumo se o arquivo mudou.
-- Transcrição roda no processo local, com `whisper` (`small` por padrão,
+- Transcrição rodava no processo local, com `whisper` (`small` por padrão,
   `turbo` com CUDA e GPU disponível — `crates/tupi-transcribe/src/model.rs:13-16`,
-  `default_model`:24-30) e o subcomando responde antes de abrir redb e provedor
-  (`crates/tupi/src/main.rs:81-85`).
+  `default_model`:24-30) e o subcomando respondia antes de abrir redb e provedor
+  (`crates/tupi/src/main.rs:81-85`). **Removida no
+  [ADR 0012](0012-ggml-duplicado.md)**: o whisper.cpp era a segunda cópia de
+  ggml e impedia o binário `cuda` de linkar.
 
 Rota remota existe em dois pontos: o turno principal
 (`crates/tupi/src/config.rs:27-59`) e o executor do SDD, que carrega `provider`
@@ -100,8 +102,9 @@ pergunta, nem no turno nem nas tools.
   depois; o índice guarda o hash do arquivo e descarta resumo obsoleto.
 - Degradação precisa ser legível: busca lexical quando não há embedder, ausência
   de resumo quando não há gerador. Tool que prometer resumo sem gerador mente.
-- `tupi transcribe` roda sem chave de API e sem redb, porque responde no `main`
-  antes da pilha da TUI (`crates/tupi/src/main.rs:81-85`).
+- `tupi transcribe` rodava sem chave de API e sem redb, porque respondia no
+  `main` antes da pilha da TUI (`crates/tupi/src/main.rs:81-85`); saiu no
+  [ADR 0012](0012-ggml-duplicado.md).
 - A documentação do tema fica em [`docs/philosophy.md`](../philosophy.md) (P1 e
   P2), [`docs/rules/local-first.md`](../rules/local-first.md) e na linha "hoje ×
   direção" do philosophy; qualquer texto novo sobre local-first precisa manter a

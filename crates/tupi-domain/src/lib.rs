@@ -1,9 +1,11 @@
 pub mod context;
 pub mod memory;
 pub mod sdd;
+pub mod thinking;
 pub mod tokens;
 mod usage;
 
+pub use thinking::{THINKING_MODES, ThinkingMode};
 pub use usage::Usage;
 
 mod workflow;
@@ -261,6 +263,14 @@ pub enum Event {
     },
     ModeChanged {
         mode: AgentMode,
+    },
+    /// O esforço de raciocínio da sessão mudou por `/effort` ou `ctrl+t`.
+    ///
+    /// Sai uma vez por troca aceita, com o nível já aplicado: o rodapé mostra
+    /// este valor, não o que foi pedido, porque `auto` e um nível explícito
+    /// podem coincidir no mesmo texto e o consumidor não deve adivinhar.
+    ThinkingChanged {
+        mode: ThinkingMode,
     },
 }
 

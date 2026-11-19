@@ -1,9 +1,21 @@
 {
+  "name": "tupi-cli",
+  "agents": {
+    "explore": { "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free" },
+    "writer": { "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free" }
+  },
   "dashboard_web_port": 7788,
   "docs_folders": [
     "./docs"
   ],
   "lang": "pt-br (portugues brasileiro)",
+  "providers": {
+    "openrouter": {
+      "allowed_models": [
+        "nvidia/nemotron-3-ultra-550b-a55b:free"
+      ]
+    }
+  },
   "models": {
     "antigravity/gemini-4-hydrogen-high": {
       "context_window": 200000
@@ -18,8 +30,19 @@
       "context_window": 200000
     },
     "openai-plan/gpt-6.2-sol": {
+      "context_window": 200000
+    },
+    "local/lfm3": {
+      "context_window": 20000
+    },
+    "local/lfm2.5-q4": {
       "context_window": 64000
+    },
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b": {
+      "context_window": 64000
+    },
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free": {
+      "context_window": 200000
     }
-  },
-  "name": "tupi-cli"
+  }
 }

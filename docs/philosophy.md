@@ -22,9 +22,9 @@ pequenos a partir da configuração do projeto, não do humor do modelo:
   (`crates/tupi/src/local_models.rs:14-22`) e `load_generator` (`:36-44`)
   devolvem `Option`; sem a feature `local-models` o slot fica vazio e a busca
   segue lexical (`crates/tupi/src/local_models.rs:26-32` e `:48-54`).
-- `transcribe` segue a mesma regra: o subcomando responde no `main` antes de
-  abrir redb e provedor (`crates/tupi/src/main.rs:21-506`) e a inferência roda
-  no processo local (`crates/tupi-transcribe/src/engine.rs:57-105`).
+- `transcribe` saiu do binário: o whisper era a segunda cópia de ggml e
+  conflitava com o llama.cpp do embedder/generator
+  ([ADR 0012](decisions/0012-ggml-duplicado.md)).
 - O local não decide o turno: embedder e gerador entram como
   `ToolsOptions.embedder` e `ToolsOptions.generator`
   (`crates/tupi-tools/src/lib.rs:52-79`), ambos `Option`, com a busca lexical
@@ -173,5 +173,4 @@ principal é sempre API.
 | executor do SDD | API: `AgentExecutor` carrega `provider` e `model` (`crates/tupi/src/main.rs:22-37`) | mesma regra do turno principal |
 | embedding de docs | local, `LFM2.5-Embedding-350M`, opcional; sem modelo a busca cai no lexical (`crates/tupi/src/config.rs:313-320`) | cobrir também a busca dentro do código, não só a documentação |
 | resumo de documentos | local, `LFM3-1.7B`, opcional, desligável por ambiente (`crates/tupi/src/config.rs:326-328`) | resumo do próprio contexto do turno (compactação) também local |
-| `transcribe` | local (whisper), sem chave de API (`crates/tupi/src/main.rs:21-506`) | idem, sem depender de rede |
 | roteamento local↔API por dificuldade | **não existe** | escolher no turno qual modelo responde |

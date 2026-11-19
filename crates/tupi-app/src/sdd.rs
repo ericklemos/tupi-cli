@@ -246,6 +246,30 @@ pub fn compose_prefix(base: &str, mode: AgentMode) -> String {
     }
 }
 
+/// Recusa por incompatibilidade de modo, distinta de entrada malformada e de
+/// ausência de resultado. Cita o modo atual e o próximo passo compatível: no
+/// modo SDD a escrita não existe, então o pedido de implementação só continua
+/// retomando o plano e esperando um pedido explícito ("continue").
+pub fn mode_block_message(tool: &str, mode: AgentMode) -> String {
+    match mode {
+        AgentMode::Sdd => format!(
+            "NÃO — tool `{tool}` bloqueada no modo SDD (somente leitura; edições e \
+             comandos exigem o modo execução). Nada foi alterado. Próximo passo: \
+             registre o que falta via `sdd` (`upsert_spec`/`set_tasks`) e siga com o \
+             mesmo slug; a implementação começa ao retomar com `/sdd <slug>` e pedir \
+             (por exemplo, \"continue\")."
+        ),
+        mode => format!(
+            "NÃO — tool `{tool}` bloqueada no modo {}; nada foi alterado. Próximo \
+             passo: use apenas as tools do modo atual.",
+            match mode {
+                AgentMode::Docs => "docs",
+                _ => "execution",
+            }
+        ),
+    }
+}
+
 /// Prefixo do agente de implementação: o prompt base do projeto (Descoberta,
 /// Convergência, AGENTS.md) mais as regras do papel de implementador.
 pub fn compose_agent_prefix(base: &str) -> String {
@@ -287,5 +311,23 @@ mod tests {
             format!("BASE\n\n{posture}")
         );
         assert_eq!(compose_prefix("BASE", AgentMode::Execution), "BASE");
+    }
+
+    #[test]
+    fn a_blocked_tool_in_sdd_names_the_mode_and_the_way_to_resume() {
+        let message = mode_block_message("edit", AgentMode::Sdd);
+        assert!(message.starts_with("NÃO"));
+        assert!(message.contains("`edit`"));
+        assert!(message.contains("modo SDD"));
+        assert!(message.contains("Nada foi alterado"));
+        assert!(message.contains("/sdd <slug>"));
+        assert!(message.contains("continue"));
+    }
+
+    #[test]
+    fn a_blocked_tool_outside_sdd_names_the_current_mode() {
+        let message = mode_block_message("sdd", AgentMode::Docs);
+        assert!(message.contains("modo docs"));
+        assert!(message.contains("nada foi alterado"));
     }
 }

@@ -107,8 +107,8 @@ impl Ocr for CommandOcr {
 
 /// Transcrição por `whisper-cli` (opcional, resolvido em `PATH`).
 ///
-/// O binário oficial do projeto (`tupi-transcribe`) é injetado pelo crate
-/// `tupi` como `Transcriber`; este é o caminho de fallback.
+/// Quem consome o índice pode injetar outro `Transcriber`; este é o caminho
+/// padrão, por binário externo.
 pub struct CommandTranscriber {
     bin: String,
 }

@@ -106,9 +106,15 @@ fn result_lines(stdout: &str) -> String {
     out
 }
 
+/// Blocos de falha (`---- nome stdout ----`) com a mensagem do assert e a
+/// localização. A lista final `failures:` traz só os nomes, então cortar a
+/// partir dela devolvia falha sem motivo.
 fn failure_tail(stdout: &str) -> Option<String> {
-    let index = stdout.rfind("failures:")?;
-    Some(exec::clip(&stdout[index..], 3_000, 2_000))
+    let blocks = exec::failure_blocks(stdout);
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(blocks.join("\n\n"))
 }
 
 impl Tool for TestManyTool {

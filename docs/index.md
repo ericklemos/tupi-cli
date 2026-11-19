@@ -64,8 +64,8 @@
   `/models` via `mistral.rs` no processo, download conferido por SHA-256 e
   escolha do GGUF pela memória disponível; sem chave de API.
 - [Modelo de decisão `d1`](features/d1-decider.md) — pesos + projector no
-  `mistral.rs`, residente no `DeciderSlot` desde o boot, ~1,3 GB e
-  `TUPI_D1=off` para desligar; ainda sem consumidor.
+  `mistral.rs`, carregado no boot só com `TUPI_D1=on` (~1,3 GB); sem consumidor
+  e desligado por padrão.
 
 ## Interface (TUI)
 
@@ -121,9 +121,10 @@
   chave restrita a insumos de build.
 - [ADR 0002](decisions/0002-shell-poder-e-ruido.md) — o `shell` reduz poder e
   ruído: filtro opt-in, allowlist restrita, recusa acionável.
-- [ADR 0003](decisions/0003-local-first.md) — o mecânico (embedding, resumo,
-  transcrição) roda local; a API paga só o raciocínio do turno principal e do
-  executor do SDD, e não existe roteador.
+- [ADR 0003](decisions/0003-local-first.md) — o mecânico (embedding, resumo)
+  roda local; a API paga só o raciocínio do turno principal e do executor do
+  SDD, e não existe roteador. A transcrição, que nascia no mesmo ADR, saiu no
+  [ADR 0012](decisions/0012-ggml-duplicado.md).
 - [ADR 0004](decisions/0004-controle-por-tool.md) — nenhuma liberdade ao modelo:
   root confinado, edição com hash, allowlist no `shell`, orçamentos em
   `configs/` e descoberta obrigatória por `map`.
@@ -152,6 +153,10 @@
   no `ChatRequest` até o campo que cada provider aceita; `auto` mantém o custo e
   o tier do nome, `off` desliga de fato no Antigravity, e o piso de 64k do Claude
   segue valendo.
+- [ADR 0012](decisions/0012-ggml-duplicado.md) — `whisper-rs` e `llama-cpp-sys-2`
+  empacotavam duas cópias do ggml (0.9.5 × 0.26.0) e o binário `cuda` não linkava;
+  a saída foi remover a transcrição do produto em vez de mascarar o link com
+  `--allow-multiple-definition` (que abortava em `GGML_ASSERT` no boot).
 
 ## Regras
 

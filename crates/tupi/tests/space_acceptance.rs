@@ -3,6 +3,8 @@
 //! Roda só manualmente (o build do índice leva minutos):
 //!   cargo test -p tupi --test space_acceptance -- --ignored --nocapture
 
+#![cfg(feature = "local-models")]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

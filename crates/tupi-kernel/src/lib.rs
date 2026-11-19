@@ -15,7 +15,10 @@ mod workflow;
 pub use command::{Command, CommandBus, CommandHandler, CommandOutcome, MemoryAction};
 pub use error::{CommandError, ProviderError, QueryError};
 pub use event::EventBus;
-pub use provider::{ChatRequest, Provider, ProviderEvent, ProviderStream};
+pub use provider::{
+    ChatRequest, CONNECTABLE_PROVIDER_IDS, KEY_BASED_PROVIDER_IDS, Provider, ProviderEvent,
+    ProviderStream,
+};
 pub use query::{Query, QueryBus, QueryHandler, QueryResult};
 pub use registry::ProviderRegistry;
 pub use tool::{
@@ -42,9 +45,13 @@ mod tests {
     fn command_connect_and_event_notice_variants() {
         let cmd = Command::Connect {
             provider: "antigravity".into(),
+            api_key: None,
         };
         match cmd {
-            Command::Connect { provider } => assert_eq!(provider, "antigravity"),
+            Command::Connect {
+                provider,
+                api_key: None,
+            } => assert_eq!(provider, "antigravity"),
             _ => panic!("esperava Command::Connect"),
         }
 

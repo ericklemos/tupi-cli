@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tupi_kernel::{AgentMode, ModeMask, Tool, ToolError, ToolRegistry, ToolSpec};
+use tupi_kernel::{AgentMode, Effect, ModeMask, Tool, ToolError, ToolRegistry, ToolSpec};
 use serde_json::Value;
 
 struct ExecTool;
@@ -17,6 +17,11 @@ impl Tool for ExecTool {
     fn call(&self, _: Value) -> Result<String, ToolError> {
         Ok(String::new())
     }
+
+    /// Shell: não enumera o que altera.
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Opaque
+    }
 }
 
 struct SharedTool;
@@ -32,6 +37,10 @@ impl Tool for SharedTool {
 
     fn call(&self, _: Value) -> Result<String, ToolError> {
         Ok(String::new())
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::ReadOnly
     }
 
     fn mode_mask(&self) -> ModeMask {

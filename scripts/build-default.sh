@@ -7,20 +7,17 @@
 #
 # Por que `--features cuda` é o build cheio (`crates/tupi/Cargo.toml:57`):
 #
-#   cuda = ["local-models", "transcribe", "tupi-infer/cuda", "tupi-transcribe/cuda"]
+#   cuda = ["local-models", "local-mistral", "tupi-infer/cuda",
+#           "tupi-providers/local-mistral-cuda"]
 #
-# Isto é: embedder + gerador de resumos (llama.cpp), whisper/sherpa do
-# `tupi transcribe` e o backend de GPU nos dois. O default (`local-models`) é o
-# build leve de CPU — `cargo build` sozinho não tem GPU.
+# Isto é: embedder + gerador de resumos (llama.cpp), o provedor local
+# (mistral.rs) e o backend de GPU nos dois. O default (`local-models` +
+# `local-mistral`) é o build leve de CPU — `cargo build` sozinho não tem GPU.
 #
 # O que deliberadamente NÃO entra neste comando:
 #
 # - `mimalloc`: opt-in só para o A/B de alocador (`docs/perf/allocator-and-linker.md`);
 #   medido sem ganho e nunca no build padrão.
-# - `--config scripts/infer/llama-cpp-fork.toml`: o patch para o fork com
-#   llama.cpp v0.8.0 é receita, não configuração utilizável (o fork em
-#   `vendor/llama-cpp-sys-2` é esqueleto e a tag do remoto não existe). Enquanto
-#   isso não fechar, `llama-cpp-sys-2` vem do crates.io — é o que compila.
 # - `target-cpu=native` e linker rápido: ficam em `~/.cargo/config.toml` local,
 #   nunca no repositório (`docs/perf/baseline.md`, "Opt-in local").
 #
@@ -49,8 +46,8 @@ size=$(wc -c < "$BIN" | tr -d ' ')
 echo "ok: $BIN ($size bytes)"
 
 # Sanidade do backend. `strip = "symbols"` apaga os símbolos, então a checagem é
-# por string e só avisa: binário sem CUDA continua válido (o `tupi transcribe`
-# loga o fallback para CPU em `crates/tupi-transcribe/src/asr.rs:82`).
+# por string e só avisa: binário sem CUDA continua válido (o carregador do
+# llama.cpp loga o fallback para CPU).
 if [[ $FEATURES == *cuda* ]] && command -v strings >/dev/null 2>&1; then
     if ! strings "$BIN" | grep -qi 'ggml_backend_cuda\|cudart'; then
         echo "aviso: nenhuma string de CUDA no binário; confira se o toolkit entrou (CUDACXX)" >&2

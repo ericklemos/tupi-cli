@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 use tupi_app::App;
@@ -30,8 +31,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 async fn main() -> anyhow::Result<()> {
     struct AgentExecutor {
         store: std::sync::Arc<dyn tupi_tools::sdd::SddStore>,
-        provider: std::sync::Arc<dyn tupi_kernel::Provider>,
-        model: String,
+        app: Arc<OnceLock<Weak<App>>>,
         root: std::path::PathBuf,
         events: tupi_kernel::EventBus,
         agent_tools: std::sync::Arc<dyn Fn() -> tupi_kernel::ToolRegistry + Send + Sync>,
@@ -47,6 +47,12 @@ async fn main() -> anyhow::Result<()> {
 
     impl AgentExecutor {
         fn run(&self, plan: &tupi_tools::sdd::SddPlan) -> Result<String, String> {
+            let app = self
+                .app
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or_else(|| "executor SDD sem sessão ativa".to_string())?;
+            let (provider, model) = app.selected_request_target().map_err(|error| error.to_string())?;
             let request = tupi_app::sdd_api::SddExecRequest {
                 root: self.root.clone(),
                 store: self.store.clone(),
@@ -54,8 +60,8 @@ async fn main() -> anyhow::Result<()> {
                 tools: (self.agent_tools)(),
                 agent_tools: self.agent_tools.clone(),
                 docs_agent: self.docs_agent.clone(),
-                provider: self.provider.clone(),
-                model: self.model.clone(),
+                provider,
+                model,
                 agent_prefix: self.agent_prefix.clone(),
                 max_parallel: self.max_parallel,
                 agent_max_steps: self.agent_max_steps,
@@ -82,10 +88,11 @@ async fn main() -> anyhow::Result<()> {
     // `tupi install` responde antes de qualquer inicialização pesada: não
     // exige chave de API, não abre o redb, não baixa modelo e não sobe a TUI.
     let argv: Vec<String> = std::env::args().collect();
-    // `tupi transcribe` também responde antes de abrir o redb e a TUI.
-    #[cfg(feature = "transcribe")]
-    if let Some(args) = tupi_transcribe::subcommand(&argv) {
-        std::process::exit(transcribe::run(args).await?);
+    if argv.get(1).map(String::as_str) == Some("transcribe") {
+        eprintln!(
+            "o subcomando `transcribe` foi removido: o whisper.cpp trazia uma segunda cópia do ggml e conflitava com o llama.cpp no binário (docs/decisions/0012-ggml-duplicado.md)"
+        );
+        std::process::exit(2);
     }
     if let Some(args) = install_args(&argv) {
         install::run(args)?;
@@ -136,8 +143,16 @@ async fn main() -> anyhow::Result<()> {
 
     // A credencial do OpenRouter e as demais conexões vivem no redb: o registry
     // precisa estar montado antes de resolver a seleção salva.
+    let root = tool_root()?;
+    let provider_configs = project_config::read_provider_configs(&root)?;
+    let project = startup::load_project_with_docs(&root);
     let events = EventBus::new(256);
-    let mut registry = ProviderRegistry::new();
+    let mut registry = ProviderRegistry::new().with_allowed_models(
+        provider_configs
+            .into_iter()
+            .filter_map(|(id, config)| Some((id, config.allowed_models?)))
+            .collect(),
+    );
     let deepseek_key = std::env::var("DEEPSEEK_API_KEY")
         .ok()
         .filter(|value| !value.trim().is_empty());
@@ -164,6 +179,15 @@ async fn main() -> anyhow::Result<()> {
     tupi_app::app::App::sync_connected_providers(&registry, Some(&store));
 
     let config_result = config::from_env(|key| std::env::var(key).ok());
+    let openrouter = tupi_providers::openrouter::PROVIDER_ID;
+    if (registry.get(openrouter).is_some()
+        || config_result
+            .as_ref()
+            .is_ok_and(|config| config.provider == openrouter))
+        && let Err(error) = project_config::ProjectConfig::ensure_openrouter_allowed_models(&root)
+    {
+        eprintln!("Não foi possível inicializar providers.openrouter.allowed_models: {error}");
+    }
     let log_filter = config_result
         .as_ref()
         .map(|config| config.log_filter.clone())
@@ -175,6 +199,20 @@ async fn main() -> anyhow::Result<()> {
         });
 
     let saved_selection = tupi_app::app::App::load_selected_model(&store);
+    #[cfg(feature = "local-mistral")]
+    let saved_selection = saved_selection.map(|(provider, model)| {
+        if let Some(replacement) = startup_target::saved_q8_replacement(&provider, &model)
+            && registry.get(&provider).is_some()
+        {
+            eprintln!("Modelo local salvo {model} substituído por {replacement}.");
+            if let Err(error) = store.save_setting("selected_model", replacement) {
+                eprintln!("Não foi possível salvar {replacement}; será usado nesta sessão: {error}");
+            }
+            (provider, replacement.to_owned())
+        } else {
+            (provider, model)
+        }
+    });
     let connected = store.connected_providers().unwrap_or_default();
     let env_model = std::env::var("TUPI_MODEL")
         .ok()
@@ -186,8 +224,21 @@ async fn main() -> anyhow::Result<()> {
         &registry.ids(),
         &connected,
         env_model.as_deref(),
+        &registry,
     )?;
     let (provider, model) = (target.provider, target.model);
+    // O LFM3 usa um ID canônico; quem decide seu quant é o runtime, na carga.
+    #[cfg(feature = "local-mistral")]
+    let model = if provider == tupi_providers::local::PROVIDER_ID && !model.is_empty() {
+        let normalized = tupi_providers::local::normalize_local_model(&model);
+        if registry.ensure_model_allowed(&provider, &normalized).is_ok() {
+            normalized
+        } else {
+            String::new()
+        }
+    } else {
+        model
+    };
 
     let _log_guard = init_tracing(&log_filter);
 
@@ -197,9 +248,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::debug!(path = %path.display(), "arquivo .env carregado");
     }
 
-    let root = tool_root()?;
     let root_label = root.display().to_string();
-    let project = startup::load_project_with_docs(&root);
     tracing::debug!(
         name = %project.name,
         models = project.models.len(),
@@ -364,28 +413,14 @@ async fn main() -> anyhow::Result<()> {
     tool_options.space =
         space_enabled.then(|| std::sync::Arc::new(tupi_tools::space::SpaceIndex::load(&root)));
 
-    // O gerador segue a feature `local-models`; o download só vale quando há
-    // pasta de documentação, porque é a tool `docs` que consome os resumos.
+    let shared_lfm3 = registry
+        .get(tupi_providers::local::PROVIDER_ID)
+        .map(local_models::lfm3_slot);
     let summaries_enabled = config::summaries_enabled(
         std::env::var("TUPI_RAG_SUMMARIES").ok().as_deref(),
     );
-    if summaries_enabled && !docs_folders.is_empty() {
-        let generator_slot = std::sync::Arc::new(tupi_kernel::generate::GeneratorSlot::empty());
-        let slot = std::sync::Arc::clone(&generator_slot);
-        let base = data_dir(|key| std::env::var(key).ok());
-        tokio::spawn(async move {
-            match tupi_infer::ensure_generation_model(&base, &tupi_infer::HttpFetcher).await {
-                Ok(path) => {
-                    if let Some(generator) = local_models::load_generator(&path) {
-                        slot.set(generator);
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "download do gerador falhou"),
-            }
-        });
-        tool_options.generator = Some(generator_slot);
-    } else {
-        tool_options.generator = None;
+    if summaries_enabled {
+        tool_options.generator = shared_lfm3.clone();
     }
     // O d1 não tem consumidor ainda: sobe em background para ficar pronto no
     // slot global, sem travar o boot nem falhar a sessão se o modelo faltar.
@@ -420,35 +455,35 @@ async fn main() -> anyhow::Result<()> {
             (registry, docs)
         }) as tupi_app::sdd_run::DocsAgentFactory)
     };
+    // A referência fraca não cria ciclo entre App, tools e executor SDD.
+    let sdd_app = Arc::new(OnceLock::new());
     if runner.auto_execute {
-        if let Some(provider_impl) = registry.get(&provider) {
-            let executor = std::sync::Arc::new(AgentExecutor {
-                store: sdd_store_for_tools.clone(),
-                provider: provider_impl,
-                model: model.clone(),
-                root: root.clone(),
-                events: events.clone(),
-                agent_tools,
-                docs_agent: docs_agent.clone(),
-                max_parallel: runner.max_parallel,
-                agent_max_steps: runner.agent_max_steps,
-                max_tokens: tokens.max_tokens as usize,
-                agent_timeout: std::time::Duration::from_secs(runner.agent_timeout_secs),
-                agent_prefix: tupi_app::sdd::compose_agent_prefix(&prefix),
-                repo_key: repo_key.clone(),
-                active: active_cell.clone(),
-            });
-            tool_options.sdd_executor = Some(std::sync::Arc::new(
-                move |plan: &tupi_tools::sdd::SddPlan| executor.run(plan),
-            ));
-        }
+        let executor = AgentExecutor {
+            store: sdd_store_for_tools.clone(),
+            app: Arc::clone(&sdd_app),
+            root: root.clone(),
+            events: events.clone(),
+            agent_tools,
+            docs_agent: docs_agent.clone(),
+            max_parallel: runner.max_parallel,
+            agent_max_steps: runner.agent_max_steps,
+            max_tokens: tokens.max_tokens as usize,
+            agent_timeout: std::time::Duration::from_secs(runner.agent_timeout_secs),
+            agent_prefix: tupi_app::sdd::compose_agent_prefix(&prefix),
+            repo_key: repo_key.clone(),
+            active: active_cell.clone(),
+        };
+        tool_options.sdd_executor = Some(Arc::new(
+            move |plan: &tupi_tools::sdd::SddPlan| executor.run(plan),
+        ));
     }
 
     let delegates = subagents::load(
         &root,
-        &data_dir(|key| std::env::var(key).ok()),
         mode_cell.clone(),
-        tool_options.generator.clone(),
+        shared_lfm3,
+        &project,
+        registry.clone(),
     );
     tupi_tools::register_exposed_with(
         root.clone(),
@@ -523,6 +558,14 @@ async fn main() -> anyhow::Result<()> {
             record_model_window(&root, provider, model, base_budget);
         })
     })
+    .with_openrouter_config_initializer({
+        let root = root.clone();
+        std::sync::Arc::new(move || {
+            project_config::ProjectConfig::ensure_openrouter_allowed_models(&root)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    })
     .with_debug_dir(debug_dir);
     let app = if session_thinking {
         app
@@ -539,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     let app = app.with_workflows(workflows);
     let app = app.with_memory(root.clone());
+    let _ = sdd_app.set(Arc::downgrade(&app));
 
     let web_port = resolve_web_port(cli.web_port, project.dashboard_web_port);
     let dashboard = std::sync::Arc::new(DashboardController {
@@ -1109,7 +1153,3 @@ mod web_port_tests {
         assert_eq!(resolve_web_port(0, None), 0);
     }
 }
-
-// Subcomando `tupi transcribe` (feature `transcribe`).
-#[cfg(feature = "transcribe")]
-mod transcribe;

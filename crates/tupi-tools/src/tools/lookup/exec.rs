@@ -332,28 +332,15 @@ impl<'a> Engines<'a> {
         terms.extend(alternatives.iter().cloned());
         terms.retain(|term| !term.is_empty());
         let scanner = LexicalScanner::new(self.search.root_dir.clone());
-        let matches = scanner.search(&terms, path)?;
-        let total = matches.len();
+        let scan = scanner.search_literal(&terms, path, glob, exclude)?;
+        let total = scan.matches.len();
         let mut by_file: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-        let mut filtered = 0usize;
-        for hit in matches {
+        for hit in scan.matches {
             let relative = hit
                 .file_path
                 .strip_prefix(&self.search.root_dir)
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| hit.file_path.display().to_string());
-            if let Some(pattern) = exclude
-                && glob_matches(pattern, &relative)
-            {
-                filtered += 1;
-                continue;
-            }
-            if let Some(pattern) = glob
-                && !glob_matches(pattern, &relative)
-            {
-                filtered += 1;
-                continue;
-            }
             by_file
                 .entry(relative)
                 .or_default()
@@ -376,13 +363,17 @@ impl<'a> Engines<'a> {
                 emitted += 1;
             }
         }
-        let kept = total.saturating_sub(filtered);
+        let kept = total;
         if emitted < kept {
             body.push_str(&format!(
                 "\n> {emitted} de {kept} casamentos; o resto sai por `peek` ou estreitando `path`/`glob`.\n"
             ));
         }
-        if body.is_empty() {
+        if scan.skipped > 0 {
+            body.push_str(&format!("varredura parcial: {} arquivo(s) ou entrada(s) não puderam ser lidos ou excederam o limite.\n", scan.skipped));
+        } else if scan.eligible == 0 {
+            body.push_str("nenhum arquivo elegível no escopo e filtros informados.\n");
+        } else if body.is_empty() {
             body.push_str("nenhum casamento literal.\n");
         }
         Ok(vec![plain(
@@ -391,36 +382,6 @@ impl<'a> Engines<'a> {
             priority,
         )])
     }
-}
-
-/// Casamento de globo mínimo: `*` casa qualquer trecho e `?` um caractere;
-/// suficiente para os filtros `glob`/`exclude` da varredura textual.
-fn glob_matches(pattern: &str, candidate: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let candidate: Vec<char> = candidate.chars().collect();
-    let (mut pi, mut ci) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while ci < candidate.len() {
-        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == candidate[ci]) {
-            pi += 1;
-            ci += 1;
-        } else if pi < pattern.len() && pattern[pi] == '*' {
-            star = Some(pi);
-            mark = ci;
-            pi += 1;
-        } else if let Some(at) = star {
-            pi = at + 1;
-            mark += 1;
-            ci = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < pattern.len() && pattern[pi] == '*' {
-        pi += 1;
-    }
-    pi == pattern.len()
 }
 
 fn plain(heading: String, body: String, priority: u8) -> Item {

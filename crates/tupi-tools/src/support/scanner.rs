@@ -25,6 +25,12 @@ pub struct LexicalScanner {
     root_dir: PathBuf,
 }
 
+pub(crate) struct LiteralScan {
+    pub matches: Vec<RawMatch>,
+    pub eligible: usize,
+    pub skipped: usize,
+}
+
 impl LexicalScanner {
     pub fn new(root_dir: PathBuf) -> Self {
         Self { root_dir }
@@ -37,8 +43,31 @@ impl LexicalScanner {
         terms: &[String],
         path_prefix: Option<&str>,
     ) -> Result<Vec<RawMatch>, ToolError> {
+        self.scan(terms, path_prefix, false, None, None).map(|scan| scan.matches)
+    }
+
+    pub(crate) fn search_literal(
+        &self,
+        terms: &[String],
+        path_prefix: Option<&str>,
+        glob: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<LiteralScan, ToolError> {
+        let scoped = path_prefix.is_some_and(|p| !p.trim().is_empty())
+            || glob.is_some_and(|g| !g.trim().is_empty());
+        self.scan(terms, path_prefix, scoped, glob, exclude)
+    }
+
+    fn scan(
+        &self,
+        terms: &[String],
+        path_prefix: Option<&str>,
+        markdown: bool,
+        glob: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<LiteralScan, ToolError> {
         if terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LiteralScan { matches: Vec::new(), eligible: 0, skipped: 0 });
         }
 
         let root = self
@@ -69,13 +98,17 @@ impl LexicalScanner {
                 }
                 canonical
             }
-            None => root,
+            None => root.clone(),
         };
 
         let mut types = TypesBuilder::new();
         for pattern in ["*.rs", "*.kt", "*.kts"] {
             types
                 .add("code", pattern)
+                .map_err(|error| ToolError::Other(format!("filtro de extensão: {error}")))?;
+        }
+        if markdown {
+            types.add("code", "*.md")
                 .map_err(|error| ToolError::Other(format!("filtro de extensão: {error}")))?;
         }
         types.select("code");
@@ -89,7 +122,7 @@ impl LexicalScanner {
             .map(regex::escape)
             .collect();
         if escaped.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LiteralScan { matches: Vec::new(), eligible: 0, skipped: 0 });
         }
         let pattern = escaped.join("|");
         let matcher = RegexMatcherBuilder::new()
@@ -109,15 +142,30 @@ impl LexicalScanner {
             .filter_entry(|entry| !excluded(entry));
 
         let mut matches = Vec::new();
-        for entry in builder.build().flatten() {
+        let mut eligible = 0usize;
+        let mut skipped = 0usize;
+        for entry in builder.build() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => { skipped += 1; continue; }
+            };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
+            let relative = entry.path().strip_prefix(&root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if glob.is_some_and(|pattern| !glob_matches(pattern, &relative))
+                || exclude.is_some_and(|pattern| glob_matches(pattern, &relative)) {
+                continue;
+            }
+            eligible += 1;
             if entry
                 .metadata()
                 .map(|metadata| metadata.len() > MAX_FILE_BYTES)
                 .unwrap_or(true)
             {
+                skipped += 1;
                 continue;
             }
             let path = entry.path();
@@ -131,6 +179,7 @@ impl LexicalScanner {
                 .multi_line(false)
                 .build();
             if searcher.search_path(&matcher, path, sink).is_err() {
+                skipped += 1;
                 continue;
             }
             matches.extend(file_matches);
@@ -141,8 +190,40 @@ impl LexicalScanner {
                 .cmp(&b.file_path)
                 .then_with(|| a.line_number.cmp(&b.line_number))
         });
-        Ok(matches)
+        Ok(LiteralScan { matches, eligible, skipped })
     }
+}
+
+fn glob_matches(pattern: &str, candidate: &str) -> bool {
+    // `**/` também pode corresponder a zero diretórios.
+    if let Some(index) = pattern.find("**/") {
+        let without_directory = format!("{}{}", &pattern[..index], &pattern[index + 3..]);
+        if glob_matches(&without_directory, candidate) {
+            return true;
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
+    let (mut pi, mut ci) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ci < candidate.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == candidate[ci]) {
+            pi += 1;
+            ci += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            mark = ci;
+            pi += 1;
+        } else if let Some(at) = star {
+            pi = at + 1;
+            mark += 1;
+            ci = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' { pi += 1; }
+    pi == pattern.len()
 }
 
 struct MatchCollector<'a> {

@@ -8,7 +8,9 @@ mod render;
 mod tests;
 
 pub(crate) use args::{build_args, command_line, execute, timeout_for};
-pub(crate) use render::{CacheNote, clip, fingerprint, finish, sections_for};
+pub(crate) use render::{
+    CacheNote, clip, failure_blocks, fingerprint, finish, sections_for,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

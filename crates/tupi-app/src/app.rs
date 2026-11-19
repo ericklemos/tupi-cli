@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use tupi_domain::{Event, Message, RequestId, Role, Session, ToolCall};
 use tupi_kernel::{
-    ChatRequest, Command, CommandError, CommandHandler, CommandOutcome, EventBus, ProviderEvent,
-    ProviderRegistry, Query, QueryError, QueryHandler, QueryResult, ToolRegistry, WorkflowIndex,
+    ChatRequest, Command, CommandError, CommandHandler, CommandOutcome, EventBus,
+    ProviderEvent, ProviderRegistry, Query, QueryError, QueryHandler, QueryResult, ToolRegistry,
+    WorkflowIndex,
 };
 use tupi_store::{MODELS_TTL_SECS, Store};
 
@@ -312,6 +313,52 @@ fn tool_spec_tokens(specs: &[tupi_kernel::ToolSpec]) -> usize {
     tupi_domain::tokens::estimate_tokens(&json)
 }
 
+/// O orçamento configurado é de entrada. No CUDA, a entrada e a saída
+/// disputam a mesma janela do motor.
+fn turn_token_limits(
+    budget: usize,
+    target: usize,
+    max_tokens: usize,
+    cuda_window: Option<usize>,
+) -> (usize, usize, usize) {
+    let Some(window) = cuda_window else {
+        return (budget, target, max_tokens);
+    };
+    let output = tupi_providers::local::cuda_output_limit(max_tokens);
+    let input = window.saturating_sub(output);
+    let input = if budget == 0 { input } else { budget.min(input) };
+    (input, target.min(input), output)
+}
+
+#[cfg(test)]
+mod local_turn_budget_tests {
+    use super::turn_token_limits;
+
+    #[test]
+    fn cuda_turn_reserves_output_within_the_engine_window() {
+        assert_eq!(
+            turn_token_limits(64_000, 16_000, 6_000, Some(8192)),
+            (7168, 7168, 1024)
+        );
+        assert_eq!(
+            turn_token_limits(3_000, 0, 512, Some(8192)),
+            (3000, 0, 512)
+        );
+        assert_eq!(
+            turn_token_limits(0, 0, 0, Some(8192)),
+            (7168, 0, 1024)
+        );
+    }
+
+    #[test]
+    fn turn_without_a_cuda_window_keeps_its_configuration() {
+        assert_eq!(
+            turn_token_limits(64_000, 16_000, 6_000, None),
+            (64_000, 16_000, 6_000)
+        );
+    }
+}
+
 struct StreamHandle {
     request_id: RequestId,
     task: tokio::task::JoinHandle<()>,
@@ -526,12 +573,16 @@ pub struct App {
     /// Persistência dos planos SDD; separada do redb de settings/modelos.
     sdd_store: Option<Arc<dyn tupi_tools::sdd::SddStore>>,
     tools: ToolRegistry,
+    subagents: Option<Arc<tupi_tools::subagents::DelegateTool>>,
     pending: Arc<Mutex<Vec<ToolCall>>>,
     next_request: AtomicU64,
     active: Arc<AtomicU64>,
     current: Arc<Mutex<Option<StreamHandle>>>,
     prefix: String,
     show_prompts: AtomicBool,
+    /// Esforço de raciocínio da sessão, em `crate::thinking::code`. Lido a cada
+    /// passo do turno para o `ChatRequest`; `auto` omite o campo no provider.
+    thinking: Arc<std::sync::atomic::AtomicU8>,
     max_tool_steps: usize,
     /// Teto de tokens por resposta do modelo. Zero deixa o padrão do provedor.
     max_tokens: usize,
@@ -569,8 +620,33 @@ pub struct App {
     session_archive: Mutex<Option<Arc<dyn crate::sessions::SessionArchive>>>,
     /// Evita repetir o aviso de falha de gravação a cada mensagem do turno.
     persist_error_reported: Arc<AtomicBool>,
+    /// Uma conexão por vez; o guarda é liberado no fim da tarefa.
+    connect_in_flight: Arc<AtomicBool>,
+    openrouter_config_initializer: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 const SDD_LOCK_NOTICE: &str = "SDD em andamento — conclua o fluxo antes de trocar de modo";
+
+/// Garante que dois `/connect` não corram juntos e gravem credencial fora de
+/// ordem. Liberado no `Drop`, inclusive quando a validação falha.
+struct ConnectGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ConnectGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
 
 impl App {
     pub fn new(
@@ -584,6 +660,15 @@ impl App {
 
     pub fn with_repo_key(mut self: Arc<Self>, repo_key: String) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("App recém-criado").repo_key = Some(repo_key);
+        self
+    }
+
+    pub fn with_openrouter_config_initializer(
+        mut self: Arc<Self>,
+        initializer: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("App recém-criado").openrouter_config_initializer =
+            Some(initializer);
         self
     }
 
@@ -622,6 +707,44 @@ impl App {
 
     pub fn mode(&self) -> tupi_kernel::AgentMode {
         tupi_kernel::AgentMode::from_u8(self.mode.load(Ordering::SeqCst))
+    }
+
+    /// Esforço de raciocínio aplicado à sessão; `auto` omite o campo no provider.
+    pub fn thinking(&self) -> tupi_domain::ThinkingMode {
+        crate::thinking::from_code(self.thinking.load(Ordering::SeqCst))
+    }
+
+    /// Padrão do repositório (`configs/thinking.ron`), injetado por quem monta o
+    /// `App`. Não toca em redb: o que já está gravado na sessão continua valendo.
+    pub fn with_thinking(mut self: Arc<Self>, mode: tupi_domain::ThinkingMode) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("App recém-criado")
+            .thinking
+            .store(crate::thinking::code(mode), Ordering::SeqCst);
+        self
+    }
+
+    /// `/effort <modo>` e `ctrl+t`: grava em redb antes de trocar o atômico,
+    /// para o nível exibido ser sempre o que sobrevive ao restart.
+    fn set_thinking(
+        &self,
+        mode: tupi_domain::ThinkingMode,
+    ) -> Result<CommandOutcome, CommandError> {
+        if let Some(store) = self.store.as_ref()
+            && let Err(error) =
+                store.save_setting(crate::thinking::THINKING_KEY, crate::thinking::value(mode))
+        {
+            return Err(CommandError::Internal(format!(
+                "falha ao gravar a configuração de esforço: {error}"
+            )));
+        }
+
+        self.thinking
+            .store(crate::thinking::code(mode), Ordering::SeqCst);
+        self.events.publish(Event::Notice {
+            message: format!("esforço de raciocínio: {mode}"),
+        });
+        Ok(CommandOutcome::ThinkingChanged { mode })
     }
 
     fn apply_mode(&self, mode: tupi_kernel::AgentMode) -> Result<CommandOutcome, CommandError> {
@@ -797,6 +920,22 @@ impl App {
             )
             .is_some_and(|value| crate::debug::enabled(Some(value.as_str())));
 
+        // O padrão do repositório chega por `with_thinking`; o que a sessão
+        // gravou em redb vence, para a escolha sobreviver ao restart.
+        let thinking = store
+            .as_ref()
+            .and_then(
+                |store| match store.setting(crate::thinking::THINKING_KEY) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(%error, "falha ao ler o esforço de raciocínio");
+                        None
+                    }
+                },
+            )
+            .map(|value| crate::thinking::saved(Some(value.as_str())))
+            .unwrap_or_default();
+
         Self::sync_connected_providers(&registry, store.as_ref());
 
         let app = Arc::new(Self {
@@ -811,9 +950,13 @@ impl App {
             store,
             sdd_store: None,
             tools,
+            subagents: None,
             pending: Arc::new(Mutex::new(Vec::new())),
             prefix,
             show_prompts: AtomicBool::new(show_prompts),
+            thinking: Arc::new(std::sync::atomic::AtomicU8::new(crate::thinking::code(
+                thinking,
+            ))),
             max_tool_steps: MAX_TOOL_STEPS,
             max_tokens: 0,
             context_budget: AtomicUsize::new(tupi_domain::context::DEFAULT_CONTEXT_TOKENS),
@@ -835,9 +978,23 @@ impl App {
             repo_key: None,
             session_archive: Mutex::new(None),
             persist_error_reported: Arc::new(AtomicBool::new(false)),
+            connect_in_flight: Arc::new(AtomicBool::new(false)),
+            openrouter_config_initializer: None,
         });
         app.apply_context();
         app
+    }
+
+    pub fn with_subagents(
+        mut self: Arc<Self>,
+        delegates: Arc<tupi_tools::subagents::DelegateTool>,
+    ) -> Arc<Self> {
+        let app = Arc::get_mut(&mut self).expect("App recém-criado");
+        app.tools = tupi_tools::subagents::coordinator_tools(
+            std::mem::take(&mut app.tools), delegates.clone(),
+        );
+        app.subagents = Some(delegates);
+        self
     }
 
     /// Liga o catálogo de workflows lido do projeto, em `tupi-tools`.
@@ -1072,12 +1229,22 @@ impl App {
         Ok(CommandOutcome::SessionDeleted { id, found })
     }
     pub fn provider(&self) -> Result<std::sync::Arc<dyn tupi_kernel::Provider>, CommandError> {
+        self.selected_request_target().map(|(provider, _)| provider)
+    }
+
+    pub fn selected_request_target(
+        &self,
+    ) -> Result<(Arc<dyn tupi_kernel::Provider>, String), CommandError> {
         let id = self.provider_id.lock().unwrap().clone();
-        if self.registry.get(&id).is_none() {
-            Self::sync_connected_providers(&self.registry, self.store.as_ref());
+        let model = self.model.lock().unwrap().clone();
+        self.registry.ensure_model_allowed(&id, &model)?;
+        if let Some(provider) = self.registry.get(&id) {
+            return Ok((provider, model));
         }
+        Self::sync_connected_providers(&self.registry, self.store.as_ref());
         self.registry
             .get(&id)
+            .map(|provider| (provider, model))
             .ok_or_else(|| CommandError::Internal(format!("provedor '{}' não registrado", id)))
     }
 
@@ -1085,6 +1252,19 @@ impl App {
         if self.active.load(Ordering::SeqCst) != 0 {
             return Err(CommandError::Busy);
         }
+
+        let (provider, requested_model) = match model.split_once('/') {
+            Some((provider, model)) => (provider.to_owned(), model),
+            None => (self.provider_id.lock().unwrap().clone(), model.as_str()),
+        };
+        if provider == tupi_providers::local::PROVIDER_ID
+            && tupi_providers::local::parse_model(requested_model).is_none()
+        {
+            return Err(CommandError::Internal(format!(
+                "modelo local desconhecido: {requested_model}; escolha no /models"
+            )));
+        }
+        self.registry.ensure_model_allowed(&provider, requested_model)?;
 
         if let Some((prov, m)) = model.split_once('/') {
             if self.registry.get(prov).is_none() {
@@ -1125,8 +1305,8 @@ impl App {
             return Err(CommandError::Busy);
         }
 
-        let provider = match self.provider() {
-            Ok(provider) => provider,
+        let (provider, model) = match self.selected_request_target() {
+            Ok(target) => target,
             Err(error) => {
                 self.active.store(0, Ordering::SeqCst);
                 return Err(error);
@@ -1140,19 +1320,28 @@ impl App {
             self.sdd_flow_started.store(true, Ordering::SeqCst);
         }
 
-        let model = self.model.lock().unwrap().clone();
-        let provider_id = self.provider_id.lock().unwrap().clone();
+        let provider_id = provider.id().to_owned();
         let tools = self.tools.clone();
+        let subagents = self.subagents.clone();
         let base_prefix = self.prefix.clone();
         let mode_cell = Arc::clone(&self.mode);
+        let thinking_cell = Arc::clone(&self.thinking);
         let sdd_flow_started = Arc::clone(&self.sdd_flow_started);
         let sdd_store = self.sdd_store.clone();
         let sdd_repo_key = self.repo_key.clone();
         let show_prompts = self.show_prompts.load(Ordering::SeqCst);
         let max_tool_steps = self.max_tool_steps;
-        let max_tokens = self.max_tokens;
-        let context_budget = self.context_budget.load(Ordering::SeqCst);
-        let context_target = self.context_target.load(Ordering::SeqCst);
+        let cuda_window = if provider_id == tupi_providers::local::PROVIDER_ID {
+            tupi_providers::local::cuda_chat_window()
+        } else {
+            None
+        };
+        let (context_budget, context_target, max_tokens) = turn_token_limits(
+            self.context_budget.load(Ordering::SeqCst),
+            self.context_target.load(Ordering::SeqCst),
+            self.max_tokens,
+            cuda_window,
+        );
         let context_recent_results = self.context_recent_results.load(Ordering::SeqCst);
         let token_scale = Arc::clone(&self.token_scale);
         // Virada de turno: a única janela em que a escala pode subir. Dentro do
@@ -1268,7 +1457,11 @@ impl App {
                     tupi_kernel::AgentMode::from_u8(mode_cell.load(Ordering::SeqCst));
                 let specs = tools.specs_for_mode(current_mode);
                 let tool_tokens = tool_spec_tokens(&specs);
-                let prefix = crate::sdd::compose_prefix(&base_prefix, current_mode);
+                let mut prefix = crate::sdd::compose_prefix(&base_prefix, current_mode);
+                if let Some(delegates) = &subagents {
+                    prefix.push_str("\n\n");
+                    prefix.push_str(&delegates.section(current_mode));
+                }
                 let prefix_tokens = if prefix.is_empty() {
                     0
                 } else {
@@ -1371,13 +1564,18 @@ impl App {
                         ));
                     }
                 }
+                // O nível é lido do atômico a cada passo: `/effort` no meio do
+                // turno vale do próximo request em diante, sem mexer no que já
+                // saiu.
+                let thinking = crate::thinking::from_code(thinking_cell.load(Ordering::SeqCst));
                 let request = ChatRequest::new(model.clone(), messages)
                     .with_tools(if final_step {
                         Vec::new()
                     } else {
                         specs.clone()
                     })
-                    .with_max_tokens(max_tokens);
+                    .with_max_tokens(max_tokens)
+                    .with_thinking(thinking);
 
                 if show_prompts {
                     events.publish(Event::PromptMessages {
@@ -1456,6 +1654,9 @@ impl App {
                                         }
                                         ProviderEvent::Reasoning(text) => {
                                             streamed_reasoning.push_str(&text);
+                                        }
+                                        ProviderEvent::Notice(text) => {
+                                            events.publish(Event::Notice { message: text });
                                         }
                                         ProviderEvent::ToolCalls(tool_calls) => {
                                             if telemetry.is_enabled() {
@@ -1628,30 +1829,18 @@ impl App {
                     String,
                     (String, bool, std::time::Duration),
                 > = std::collections::HashMap::new();
-                {
+                for (call_index, call) in calls.iter().cloned().enumerate() {
+                    if active.load(Ordering::SeqCst) != request_id {
+                        break;
+                    }
                     use futures_util::StreamExt as _;
-                    let mut index = 0;
-                    while index < calls.len() {
-                        let start = index;
-                        if crate::tool_batch::call_is_parallel(&tools, &calls[index], current_mode)
-                        {
-                            while index < calls.len()
-                                && crate::tool_batch::call_is_parallel(
-                                    &tools,
-                                    &calls[index],
-                                    current_mode,
-                                )
-                            {
-                                index += 1;
-                            }
-                        } else {
-                            index += 1;
-                        }
-                        // Lote de um só não ganha nada: segue o caminho serial.
-                        if index - start < 2 {
-                            continue;
-                        }
-                        let batch: Vec<ToolCall> = calls[start..index].to_vec();
+                    let starts_group = crate::tool_batch::call_is_parallel(&tools, &call, current_mode)
+                        && (call_index == 0 || !crate::tool_batch::call_is_parallel(&tools, &calls[call_index - 1], current_mode));
+                    if starts_group {
+                        let end = (call_index..calls.len())
+                            .find(|&index| !crate::tool_batch::call_is_parallel(&tools, &calls[index], current_mode))
+                            .unwrap_or(calls.len());
+                        let batch: Vec<ToolCall> = if end - call_index >= 2 { calls[call_index..end].to_vec() } else { Vec::new() };
                         let results: Vec<(usize, String, bool, std::time::Duration)> =
                             futures_util::stream::iter(batch.iter().cloned().enumerate().map(
                                 |(offset, call)| {
@@ -1685,11 +1874,6 @@ impl App {
                                 prefetched.insert(call.id.clone(), result);
                             }
                         }
-                    }
-                }
-                for call in calls {
-                    if active.load(Ordering::SeqCst) != request_id {
-                        break;
                     }
 
                     tool_log.push(format!(
@@ -1731,8 +1915,13 @@ impl App {
                     let (mut content, ok) = if let Some((content, ok, _)) = prefetched_call.clone()
                     {
                         (content, ok)
+                    } else if subagents.is_some() && !specs.iter().any(|spec| spec.name == call.name) {
+                        (format!(
+                            "Tool `{}` indisponível neste modo. Delegue leitura ou escrita via `delegate`.",
+                            call.name,
+                        ), false)
                     } else if blocked {
-                        (format!("tool '{}' bloqueada neste modo", call.name), false)
+                        (crate::sdd::mode_block_message(&call.name, current_mode), false)
                     } else {
                         match if call.name == tupi_kernel::pipeline::PIPELINE_TOOL {
                             crate::pipeline::execute(
@@ -2168,6 +2357,46 @@ impl App {
         registry.register(Arc::new(provider));
     }
 
+    /// Credenciais do `openrouter` vivem em `provider_credentials("openrouter")`.
+    pub fn load_openrouter_credentials(
+        store: &Store,
+    ) -> Option<tupi_providers::openrouter::OpenRouterCredentials> {
+        match store.provider_credentials(tupi_providers::openrouter::PROVIDER_ID) {
+            Ok(Some(raw)) => {
+                if let Some(creds) =
+                    tupi_providers::openrouter::OpenRouterCredentials::from_json_str(&raw)
+                {
+                    return Some(creds);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "falha ao ler credenciais do openrouter no redb");
+            }
+        }
+
+        None
+    }
+
+    pub fn save_openrouter_credentials(
+        store: &Store,
+        creds: &tupi_providers::openrouter::OpenRouterCredentials,
+    ) -> Result<(), tupi_store::StoreError> {
+        let json = creds
+            .to_json_string()
+            .map_err(|error| tupi_store::StoreError::Corrupt(error.to_string()))?;
+        store.save_provider_credentials(tupi_providers::openrouter::PROVIDER_ID, &json)
+    }
+
+    pub fn register_openrouter_credentials(
+        registry: &ProviderRegistry,
+        creds: tupi_providers::openrouter::OpenRouterCredentials,
+    ) {
+        registry.register(Arc::new(
+            tupi_providers::openrouter::OpenRouterProvider::new(creds.api_key),
+        ));
+    }
+
     pub fn load_selected_model(store: &Store) -> Option<(String, String)> {
         let prov = match store.setting("selected_provider") {
             Ok(Some(value)) if !value.trim().is_empty() => value,
@@ -2214,8 +2443,7 @@ impl App {
 
     /// Ids que o `/connect` sabe conectar sem credencial no redb. Ficam aqui,
     /// no app, e não na TUI: a lista de ids é contrato de quem tem ramo de login.
-    pub const CONNECTABLE_PROVIDER_IDS: &[&str] =
-        &["antigravity", tupi_providers::openai_plan::PROVIDER_ID];
+    pub const CONNECTABLE_PROVIDER_IDS: &[&str] = tupi_kernel::CONNECTABLE_PROVIDER_IDS;
 
     /// Provedores conhecidos para o autocomplete de `/connect `: os já
     /// registrados mais os conectoráveis ainda sem credencial. Sem essa união um
@@ -2281,6 +2509,14 @@ impl App {
             {
                 Self::register_openai_plan_credentials(registry, creds, Some(Arc::clone(store)));
             }
+            if id == tupi_providers::openrouter::PROVIDER_ID
+                && registry
+                    .get(tupi_providers::openrouter::PROVIDER_ID)
+                    .is_none()
+                && let Some(creds) = Self::load_openrouter_credentials(store)
+            {
+                Self::register_openrouter_credentials(registry, creds);
+            }
         }
     }
 }
@@ -2323,6 +2559,12 @@ impl CommandHandler for App {
                     self.apply_mode(next)
                 }
                 Command::SetMode { mode } => self.apply_mode(mode),
+                Command::SetThinking { mode } => self.set_thinking(mode),
+                Command::CycleThinking => {
+                    let ladders = tupi_domain::THINKING_MODES.len() as u8;
+                    let next = (crate::thinking::code(self.thinking()) + 1) % ladders;
+                    self.set_thinking(crate::thinking::from_code(next))
+                }
                 Command::NewSession => {
                     let request_id = self.active.swap(0, Ordering::SeqCst);
                     if request_id != 0 {
@@ -2367,14 +2609,19 @@ impl CommandHandler for App {
 
                         Self::sync_connected_providers(&registry, store.as_ref());
                         let provider_ids = registry.ids();
-                        let multi_provider = provider_ids.len() > 1;
                         let mut aggregated = Vec::new();
                         let mut last_error = None;
 
                         for id in &provider_ids {
-                            let Some(prov) = registry.get(id) else { continue };
+                            if registry.catalog_disabled(id) {
+                                continue;
+                            }
 
-                            let cached = match store.as_ref() {
+                            // O catálogo local depende da memória livre agora.
+                            let cached = match store
+                                .as_ref()
+                                .filter(|_| id != tupi_providers::local::PROVIDER_ID)
+                            {
                                 Some(store) => {
                                     let store = Arc::clone(store);
                                     let id_clone = id.clone();
@@ -2387,14 +2634,14 @@ impl CommandHandler for App {
                                 None => None,
                             };
 
-                            let models = if let Some(entry) = cached.as_ref()
+                            let mut models = if let Some(entry) = cached.as_ref()
                                 && entry.is_fresh(now_unix, MODELS_TTL_SECS)
                                 && !entry.models.is_empty()
                                 && !Self::is_legacy_antigravity_cache(id, &entry.models)
                             {
                                 entry.models.clone()
                             } else {
-                                match prov.list_models().await {
+                                match registry.raw_model_catalog(id).await {
                                     Ok(models) => {
                                         if let Some(store) = store.as_ref() {
                                             let store = Arc::clone(store);
@@ -2413,13 +2660,13 @@ impl CommandHandler for App {
                                     }
                                 }
                             };
+                            registry.filter_models(id, &mut models);
 
+                            // Sempre qualificado: ids do OpenRouter já contêm uma
+                            // barra (`anthropic/...`, `openrouter/auto`) e o
+                            // `set_model` divide no primeiro `/`.
                             for m in models {
-                                if multi_provider {
-                                    aggregated.push(format!("{id}/{m}"));
-                                } else {
-                                    aggregated.push(m);
-                                }
+                                aggregated.push(format!("{id}/{m}"));
                             }
                         }
 
@@ -2447,12 +2694,113 @@ impl CommandHandler for App {
 
                     Ok(CommandOutcome::Noop)
                 }
-                Command::Connect { provider } => {
+                Command::Connect { provider, api_key } => {
                 let Some(provider) = Self::resolve_connect_provider(&provider) else {
-                    return Err(CommandError::Internal(format!(
-                        "provedor '{provider}' não suporta /connect"
-                    )));
+                    return Err(CommandError::Internal(
+                        "provedor desconhecido; use /connect <provedor>".to_string(),
+                    ));
                 };
+
+                if provider == tupi_providers::openrouter::PROVIDER_ID {
+                    let Some(api_key) = api_key
+                        .map(|key| key.trim().to_string())
+                        .filter(|key| !key.is_empty())
+                    else {
+                        return Err(CommandError::Internal(
+                            "use /connect openrouter <api-key>".to_string(),
+                        ));
+                    };
+                    let Some(guard) = ConnectGuard::acquire(&self.connect_in_flight) else {
+                        return Err(CommandError::Internal(
+                            "conexão já em andamento".to_string(),
+                        ));
+                    };
+
+                    let events = self.events.clone();
+                    let registry = self.registry.clone();
+                    let store = self.store.clone();
+                    let initialize_config = self.openrouter_config_initializer.clone();
+
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let provider =
+                            tupi_providers::openrouter::OpenRouterProvider::new(api_key.clone());
+
+                        if let Err(error) = provider.validate_key().await {
+                            events.publish(Event::Notice {
+                                message: format!("Falha ao conectar OpenRouter: {error}"),
+                            });
+                            return;
+                        }
+
+                        let creds = tupi_providers::openrouter::OpenRouterCredentials { api_key };
+                        let mut save_error = None;
+                        if let Some(store_ref) = store.as_ref() {
+                            let store_clone = Arc::clone(store_ref);
+                            let creds_clone = creds.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                Self::save_openrouter_credentials(&store_clone, &creds_clone)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    tracing::warn!(
+                                        %error,
+                                        "falha ao salvar credenciais do openrouter no redb"
+                                    );
+                                    save_error = Some(error.to_string());
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        "falha na tarefa de salvamento do openrouter"
+                                    );
+                                    save_error = Some(error.to_string());
+                                }
+                            }
+                        } else {
+                            save_error = Some("banco local redb indisponível".to_string());
+                        }
+
+                        Self::register_openrouter_credentials(&registry, creds);
+
+                        if let Some(initialize) = initialize_config {
+                            let result = tokio::task::spawn_blocking(move || initialize()).await;
+                            let error = match result {
+                                Ok(Ok(())) => None,
+                                Ok(Err(error)) => Some(error),
+                                Err(error) => Some(error.to_string()),
+                            };
+                            if let Some(error) = error {
+                                events.publish(Event::Notice {
+                                    message: format!(
+                                        "Falha ao inicializar providers.openrouter.allowed_models: {error}"
+                                    ),
+                                });
+                            }
+                        }
+
+                        let message = if let Some(err) = save_error {
+                            format!("OpenRouter conectado, mas falhou ao salvar no redb: {err}")
+                        } else if registry.catalog_disabled(tupi_providers::openrouter::PROVIDER_ID) {
+                            "OpenRouter conectado e salvo! Configure providers.openrouter.allowed_models em ai.project.json e reinicie.".to_string()
+                        } else {
+                            "OpenRouter conectado e salvo! Digite /models para selecionar o modelo."
+                                .to_string()
+                        };
+                        events.publish(Event::Notice { message });
+                    });
+
+                    return Ok(CommandOutcome::Started { request_id: 0 });
+                }
+
+                if api_key.is_some() {
+                    return Err(CommandError::Internal(format!(
+                        "provedor '{provider}' não aceita chave em /connect"
+                    )));
+                }
+
                     if provider == "antigravity" {
                         let events = self.events.clone();
                         let registry = self.registry.clone();
@@ -2510,9 +2858,9 @@ impl CommandHandler for App {
                                         store.clone(),
                                     );
 
-                                    if let (Some(store_ref), Some(prov)) =
-                                        (store.as_ref(), registry.get("antigravity"))
-                                        && let Ok(models) = prov.list_models().await
+                                    if let Some(store_ref) = store.as_ref()
+                                        && !registry.catalog_disabled("antigravity")
+                                        && let Ok(models) = registry.raw_model_catalog("antigravity").await
                                     {
                                         let now_unix = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -2612,10 +2960,9 @@ impl CommandHandler for App {
                                         store.clone(),
                                     );
 
-                                    if let (Some(store_ref), Some(prov)) = (
-                                        store.as_ref(),
-                                        registry.get(tupi_providers::openai_plan::PROVIDER_ID),
-                                    ) && let Ok(models) = prov.list_models().await
+                                    if let Some(store_ref) = store.as_ref()
+                                        && !registry.catalog_disabled(tupi_providers::openai_plan::PROVIDER_ID)
+                                        && let Ok(models) = registry.raw_model_catalog(tupi_providers::openai_plan::PROVIDER_ID).await
                                     {
                                         let now_unix = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -2654,7 +3001,9 @@ impl CommandHandler for App {
 
                         Ok(CommandOutcome::Started { request_id: 0 })
                     } else {
-                        Err(CommandError::Internal(format!("provedor '{provider}' não suporta /connect")))
+                        Err(CommandError::Internal(
+                            "provedor desconhecido; use /connect <provedor>".to_string(),
+                        ))
                     }
                 }
             }
@@ -4909,6 +5258,16 @@ mod tests {
         assert!(text.contains("\"model\": \"teste\""));
     }
 
+    #[test]
+    fn connect_guard_is_single_flight() {
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let first = ConnectGuard::acquire(&flag).expect("primeira conexão");
+        assert!(ConnectGuard::acquire(&flag).is_none());
+        drop(first);
+        assert!(ConnectGuard::acquire(&flag).is_some());
+    }
+
     #[tokio::test]
     async fn an_unknown_connect_provider_keeps_the_current_message() {
         let bus = EventBus::new(4);
@@ -4923,13 +5282,14 @@ mod tests {
         let error = app
             .handle(Command::Connect {
                 provider: "desconhecido".into(),
+                api_key: None,
             })
             .await
             .expect_err("id desconhecido não abre fluxo de login");
 
         match error {
             CommandError::Internal(message) => {
-                assert_eq!(message, "provedor 'desconhecido' não suporta /connect");
+                assert_eq!(message, "provedor desconhecido; use /connect <provedor>");
             }
             _ => panic!("esperava CommandError::Internal"),
         }

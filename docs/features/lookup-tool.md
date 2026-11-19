@@ -24,8 +24,17 @@ mesma varredura de `text`), `glob`/`exclude` (filtros de caminho em `text`),
 `keywords`, `detail` (`auto`/`full`/`signatures`), `max_results`, `depth`,
 `budget_tokens` e `repeat: allow`.
 
-`mode` é atalho de op única: o `kind` vai em `mode` e os campos da op na raiz.
-Não combine com `ops`.
+Na busca literal, Rust e Kotlin são elegíveis por padrão; uma busca com `path`
+ou `glob` explícito também inclui Markdown (`.md`). Os filtros são aplicados
+antes de ler os arquivos. Por compatibilidade, `*` casa inclusive `/`, `?` casa
+um caractere e `**/` também casa zero diretórios. Arquivos ignorados e o limite
+de 1 MiB permanecem em vigor. A resposta distingue escopo sem arquivo elegível,
+busca sem casamento e varredura parcial por erro ou arquivo acima do limite.
+
+`mode` é atalho de op única aceito pelo **parser**, por compatibilidade: o `kind`
+vai em `mode` e os campos da op na raiz. Ele **não** é anunciado no schema — o
+atalho sem os campos ficava incompleto e convidava a uma chamada que não
+executava. O formato canônico é `ops`; não combine os dois.
 
 ## Contrato de saída
 
@@ -51,6 +60,9 @@ Não combine com `ops`.
 - Op sem o campo do seu `kind` — a recusa nomeia o campo que faltou.
 - Alvo repetido sem `repeat` — a recusa aponta o corpo anterior.
 
+A regra geral (separar política, entrada malformada, indisponibilidade e ausência
+real) está em [diagnóstico e próximo passo](diagnosticos-e-proximo-passo.md).
+
 ## Exposição e schema
 
 `lookup` entra em `CORE_TOOLS`, em `register_with`, no subagente
@@ -58,6 +70,11 @@ Não combine com `ops`.
 com `lookup` na lista de tools do planejamento (`configs/modes/sdd.ron`).
 `read_many` e `search` deixaram de ser expostas — continuam existindo como
 estrutura interna (`ReadTool`, `SearchTool`) que o `lookup` reusa.
+
+O schema publicado (`params::schema`, `crates/tupi-tools/src/tools/lookup/params.rs:411-450`)
+exige `ops` (`required`, `minItems: 1`), tipa uma `kind` por item e descreve o
+topo como "formato canônico: `ops` com uma ou mais operações no mesmo orçamento".
+Só isso é anunciado: `mode` sobrevive no parser, nunca no payload do modelo.
 
 Números de schema por passo (`tool_schema_tokens`):
 
@@ -77,6 +94,11 @@ declaravam. O próximo passo de schema é cortar campo, não juntar tool.
   derrubar o lote, `regex` recusado com a alternativa.
 - `crates/tupi-tools/src/tools/lookup/render.rs` — ordem por prioridade,
   envelope com handle e dedupe.
+- `crates/tupi-tools/src/tools/lookup/params.rs` —
+  `the_published_schema_requires_ops_per_op_and_announces_no_incomplete_shortcut`
+  (o schema não anuncia atalho incompleto) e
+  `one_op_and_many_ops_run_from_the_published_contract` (uma op e várias ops
+  executam a partir do contrato publicado).
 - `crates/tupi-tools/tests/tool_schema_tokens.rs` — a tabela acima.
 
 ## O que ficou fora

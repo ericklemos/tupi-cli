@@ -136,6 +136,23 @@ pub async fn run_with_dashboard(
                                     }
                                     continue;
                                 }
+                                KeyCode::Char('t' | 'T') => {
+                                    // `ctrl+t` cicla a escada de esforço. O app
+                                    // dono do ciclo responde com o nível novo, e o
+                                    // valor já vale no próximo passo do turno.
+                                    // A tecla é consumida aqui: nunca vira texto.
+                                    match buses.commands.dispatch(Command::CycleThinking).await {
+                                        Ok(CommandOutcome::ThinkingChanged { mode }) => {
+                                            state.thinking = mode;
+                                            state.notice = Some(format!(
+                                                "esforço: {mode} — vale no próximo passo do turno"
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => state.notice = Some(error.to_string()),
+                                    }
+                                    continue;
+                                }
                                 KeyCode::Char('q') => break,
                                 _ => {}
                             }
@@ -222,6 +239,22 @@ pub async fn run_with_dashboard(
                                     _ => state.cancel_pending_delete(),
                                 }
                                 continue;
+                            }
+
+                            if state.overlay.as_ref().is_some_and(|overlay| {
+                                overlay.kind == crate::state::OverlayKind::Models
+                            }) {
+                                match key.code {
+                                    KeyCode::Char(character) if !character.is_control() => {
+                                        state.overlay_query_push(character);
+                                        continue;
+                                    }
+                                    KeyCode::Backspace => {
+                                        state.overlay_query_pop();
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
                             }
 
                             match key.code {
@@ -315,6 +348,46 @@ pub async fn run_with_dashboard(
                         match key.code {
                             KeyCode::Tab => state.accept_suggestion(),
                             KeyCode::Enter if !state.input.trim().is_empty() => {
+                            // `/effort` é resolvido antes da cadeia de comandos: sem
+                            // argumento ele só informa o nível atual e a escada, e
+                            // com argumento delega ao app, que persiste o valor.
+                            if state.status == Status::Idle {
+                                let effort = state
+                                    .input
+                                    .trim()
+                                    .strip_prefix(crate::state::EFFORT_COMMAND)
+                                    .filter(|rest| rest.is_empty() || rest.starts_with(' '));
+                                if let Some(rest) = effort {
+                                    let requested = rest.trim().to_string();
+                                    state.input.clear();
+                                    state.refresh_suggestions();
+                                    let mode = (!requested.is_empty())
+                                        .then(|| tupi_domain::ThinkingMode::parse(&requested))
+                                        .flatten();
+                                    match mode {
+                                        None => {
+                                            state.notice = Some(crate::state::effort_usage(
+                                                state.thinking,
+                                            ))
+                                        }
+                                        Some(mode) => match buses
+                                            .commands
+                                            .dispatch(Command::SetThinking { mode })
+                                            .await
+                                        {
+                                            Ok(CommandOutcome::ThinkingChanged { mode }) => {
+                                                state.thinking = mode;
+                                                state.notice = Some(format!(
+                                                    "esforço: {mode} — vale no próximo passo do turno"
+                                                ));
+                                            }
+                                            Ok(_) => {}
+                                            Err(error) => state.fail(&error.to_string()),
+                                        },
+                                    }
+                                    continue;
+                                }
+                            }
                                 let input = state.input.trim().to_string();
 
                                 if state.status != Status::Idle {
@@ -328,24 +401,23 @@ pub async fn run_with_dashboard(
                                         state.enqueue(&input);
                                     }
                                 } else if input.starts_with('/') {
-                                    if input == "/connect" || input.starts_with("/connect ") {
-                                        let provider_name = input
-                                            .strip_prefix("/connect")
-                                            .map(str::trim)
-                                            .filter(|name| !name.is_empty())
-                                            .unwrap_or("antigravity");
+                                    if let Some((provider_name, api_key)) =
+                                        crate::state::parse_connect_input(&input)
+                                    {
                                         state.input.clear();
                                         state.refresh_suggestions();
                                         match buses
                                             .commands
                                             .dispatch(Command::Connect {
-                                                provider: provider_name.to_string(),
+                                                provider: provider_name.clone(),
+                                                api_key,
                                             })
                                             .await
                                         {
                                             Ok(_) => {
-                                                state.notice =
-                                                    Some(format!("iniciando conexão com {provider_name}…"))
+                                                state.notice = Some(format!(
+                                                    "iniciando conexão com {provider_name}…"
+                                                ))
                                             }
                                             Err(error) => state.fail(&error.to_string()),
                                         }
@@ -483,7 +555,7 @@ pub async fn run_with_dashboard(
                                                 extra,
                                             )
                                             .await,
-                                            None => state.fail(&format!("comando desconhecido: {input}")),
+                                            None => state.fail(&crate::state::unknown_command_notice(&input)),
                                         }
                                     }
                                 } else {
@@ -646,6 +718,7 @@ pub async fn run_with_dashboard(
                         request_id,
                         call_id,
                         ok,
+                        summary,
                         detail,
                         duration_us,
                         ..
@@ -658,7 +731,9 @@ pub async fn run_with_dashboard(
                         state.finish_tool(
                             &call_id,
                             ok,
-                            (!detail.trim().is_empty()).then_some(detail),
+                            (!detail.trim().is_empty())
+                                .then_some(detail)
+                                .or_else(|| (!ok && !summary.trim().is_empty()).then_some(summary)),
                             Some(std::time::Duration::from_micros(duration_us)),
                         );
                     }
@@ -670,7 +745,12 @@ pub async fn run_with_dashboard(
                     }
                     Ok(Event::ModelsLoaded { models }) => {
                         state.notice = None;
-                        state.open_overlay(" modelos ", models);
+                        state.open_overlay_kind(
+                            crate::state::OverlayKind::Models,
+                            " modelos ",
+                            models,
+                            Vec::new(),
+                        );
                     }
                     Ok(Event::ModelsFailed { message }) => {
                         state.fail(&message);
@@ -1244,8 +1324,10 @@ fn draw_composer(frame: &mut ratatui::Frame<'_>, state: &ChatState, area: Rect, 
     // alinhar com o texto depois do prompt.
     let input_width = inner.width.saturating_sub(2).max(1) as usize;
     // `wrap_input`, não `wrap_text`: o composer mostra o rascunho como foi
-    // digitado, inclusive o espaço final que anda o cursor.
-    let wrapped = wrap_input(&state.input, input_width);
+    // digitado, inclusive o espaço final que anda o cursor. A cauda de
+    // `/connect openrouter <chave>` é mascarada só no desenho.
+    let shown = crate::state::mask_connect_secret(&state.input);
+    let wrapped = wrap_input(&shown, input_width);
     let start = wrapped.len().saturating_sub(inner.height as usize);
     let visible = &wrapped[start..];
 
@@ -1357,6 +1439,40 @@ fn draw_details(
     provider: &str,
     area: Rect,
 ) {
+    draw_details_at(
+        frame,
+        state,
+        model,
+        provider,
+        area,
+        std::time::Instant::now(),
+    );
+}
+
+/// Tempo do estado em forma curta, no máximo 6 colunas: segundos, depois
+/// minutos e horas. O valor vem das métricas guardadas no estado; aqui só se
+/// formata.
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+/// Mesmo rodapé com o relógio explícito: o tempo do estado nasce no estado
+/// (`turn_elapsed`), o render só escolhe o instante que lê.
+fn draw_details_at(
+    frame: &mut ratatui::Frame<'_>,
+    state: &ChatState,
+    model: &str,
+    provider: &str,
+    area: Rect,
+    now: std::time::Instant,
+) {
     fn format_compact_tokens(tokens: u64) -> String {
         if tokens < 1_000 {
             return tokens.to_string();
@@ -1367,6 +1483,17 @@ fn draw_details(
         } else {
             format!("{}.{}k", tenths / 10, tenths % 10)
         }
+    }
+
+    /// Barra compacta de contexto: 8 colunas, proporção arredondada para a
+    /// célula mais próxima (`35%` vira `███░░░░░`). Só existe com orçamento
+    /// conhecido, e a cor vem do limiar calculado em `draw_details`.
+    fn context_bar(percent: u64) -> String {
+        const CELLS: usize = 8;
+        let filled = (percent.min(100) as usize * CELLS + 50) / 100;
+        (0..CELLS)
+            .map(|cell| if cell < filled { '█' } else { '░' })
+            .collect()
     }
 
     /// Placar das tools do turno, ao lado do contexto: total em cinza e, se
@@ -1412,18 +1539,57 @@ fn draw_details(
         tupi_kernel::AgentMode::Docs => ("[DOCS]", Color::Magenta),
     };
 
-    let left = Line::from(vec![
-        Span::styled(" ● ", Style::default().fg(state_color)),
-        Span::styled(
-            format!("{mode_badge} "),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(model.to_string(), Style::default().fg(Color::Gray)),
-        Span::styled(
-            format!("  ·  {provider}  ·  {}", status_label(state.status)),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]);
+    // O esforço anda junto do modelo, no lado esquerdo, porque é aí que o
+    // usuário olha para saber em que modo o próximo turno vai rodar. Em tela
+    // estreita ele é o primeiro a sair: `auto` é o padrão e não manda campo
+    // nenhum ao provider, então escondê-lo não esconde comportamento.
+    let effort_label = "  ·  effort ";
+    let effort_value = state.thinking.as_str();
+    let effort_width = (effort_label.width() + effort_value.width()) as u16;
+    let effort_color = if state.thinking.is_auto() {
+        Color::DarkGray
+    } else {
+        Color::Cyan
+    };
+
+    // O tempo do estado sai de `turn_elapsed`, que já lê o relógio guardado nas
+    // métricas do estado: em Idle não há turno em voo e nada aparece.
+    let elapsed = state.turn_elapsed(now).map(format_elapsed);
+
+    let left_line = |show_effort: bool| {
+        let mut spans = vec![
+            Span::styled(" ● ", Style::default().fg(state_color)),
+            Span::styled(
+                format!("{mode_badge} "),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(model.to_string(), Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!("  ·  {provider}  ·  {}", status_label(state.status)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ];
+        if let Some(elapsed) = &elapsed {
+            spans.push(Span::styled(
+                format!("  ·  {elapsed}"),
+                crate::theme::paint(crate::theme::Role::Muted),
+            ));
+        }
+        if show_effort {
+            spans.push(Span::styled(
+                effort_label.to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            spans.push(Span::styled(
+                effort_value.to_string(),
+                Style::default().fg(effort_color),
+            ));
+        }
+        Line::from(spans)
+    };
+
+    let left_width = left_line(false).width() as u16;
+    let left_full_width = left_width + effort_width;
 
     // O `ctrl+o` só entra no rodapé quando existe tool para abrir: atalho
     // anunciado que não faz nada é pior do que atalho invisível.
@@ -1465,47 +1631,71 @@ fn draw_details(
             .map(|(_, width)| *width + 5)
             .unwrap_or(0);
 
-        let left_width = left.width() as u16;
-        let ctx_width = ("ctx ".width() + value.width()) as u16;
-        let full_width = full_hints.width() as u16 + 5 + placar_width + ctx_width;
-        let short_width = short_hints.width() as u16 + 5 + placar_width + ctx_width;
+        // A barra é a leitura rápida do mesmo número: 8 colunas fixas, pintadas
+        // com a cor do limiar. Ela entra no `ctx_width` existente e é a última
+        // peça a cair dentro do contexto — o número sobrevive sozinho.
+        let bar = percent.map(context_bar);
+        let bar_width = bar
+            .as_ref()
+            .map(|bar| bar.width() as u16 + 1)
+            .unwrap_or(0);
 
-        // O placar entra antes do contexto e é a primeira coisa a cair quando
-        // a largura aperta: o contexto nunca sai por causa dele.
-        let right_line = |hints: &str| {
-            let mut spans = vec![Span::styled(
-                format!("{hints}  ·  "),
-                Style::default().fg(Color::DarkGray),
-            )];
-            if let Some((placar, _)) = &placar {
-                spans.extend(placar.iter().cloned());
-                spans.push(Span::raw("  ·  "));
+        let left_width = left_line(false).width() as u16;
+        let ctx_width = ("ctx ".width() + value.width()) as u16;
+        let ctx_full_width = ctx_width + bar_width;
+        let full_width = full_hints.width() as u16 + 5 + placar_width + ctx_full_width;
+        let short_width = short_hints.width() as u16 + 5 + placar_width + ctx_full_width;
+
+        // Ordem de sacrifício: atalhos, depois o placar, depois a barra. O
+        // contexto nunca sai por causa de nenhum deles.
+        let ctx_spans = |with_bar: bool| {
+            let mut spans = vec![Span::styled("ctx ", Style::default().fg(Color::DarkGray))];
+            if with_bar {
+                if let Some(bar) = &bar {
+                    spans.push(Span::styled(bar.clone(), Style::default().fg(ctx_color)));
+                    spans.push(Span::raw(" "));
+                }
             }
-            spans.push(Span::styled("ctx ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(value.clone(), Style::default().fg(ctx_color)));
+            spans
+        };
+
+        let right_line = |hints: Option<&str>, with_bar: bool| {
+            let mut spans = Vec::new();
+            if let Some(hints) = hints {
+                spans.push(Span::styled(
+                    format!("{hints}  ·  "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+                if let Some((placar, _)) = &placar {
+                    spans.extend(placar.iter().cloned());
+                    spans.push(Span::raw("  ·  "));
+                }
+            }
+            spans.extend(ctx_spans(with_bar));
             Line::from(spans)
         };
 
         let (right_line, right_width) = if area.width >= left_width + 2 + full_width {
-            (right_line(full_hints), full_width + 1)
+            (right_line(Some(full_hints), true), full_width + 1)
         } else if area.width >= left_width + 2 + short_width {
-            (right_line(short_hints), short_width + 1)
+            (right_line(Some(short_hints), true), short_width + 1)
+        } else if area.width > ctx_full_width + 10 {
+            (right_line(None, true), ctx_full_width + 1)
         } else if area.width > ctx_width + 10 {
-            (
-                Line::from(vec![
-                    Span::styled("ctx ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(value, Style::default().fg(ctx_color)),
-                ]),
-                ctx_width + 1,
-            )
+            // Estreito demais para a barra: ela cai antes do número.
+            (right_line(None, false), ctx_width + 1)
         } else {
-            frame.render_widget(Paragraph::new(left), area);
+            frame.render_widget(left_line(area.width >= left_full_width), area);
             return;
         };
 
         let [left_area, right_area] =
             Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)]).areas(area);
 
+        // O esforço só entra se couber inteiro ao lado do painel da direita:
+        // palavra cortada no meio é pior do que campo ausente.
+        let left = left_line(area.width.saturating_sub(right_width) >= left_full_width);
         frame.render_widget(Paragraph::new(left), left_area);
         frame.render_widget(
             Paragraph::new(right_line).alignment(Alignment::Right),
@@ -1520,6 +1710,7 @@ fn draw_details(
         let [left_area, right_area] =
             Layout::horizontal([Constraint::Min(10), Constraint::Length(hint_width)]).areas(area);
 
+        let left = left_line(left_area.width >= left_full_width);
         frame.render_widget(Paragraph::new(left), left_area);
         frame.render_widget(
             Paragraph::new(full_hints)
@@ -1528,6 +1719,7 @@ fn draw_details(
             right_area,
         );
     } else {
+        let left = left_line(area.width >= left_full_width);
         frame.render_widget(Paragraph::new(left), area);
     }
 }
@@ -1579,7 +1771,12 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &ChatState) {
     fn hints(overlay: &crate::state::Overlay, visible: usize) -> String {
         let memory = overlay.title.contains("memória");
         let pendings = overlay.title.contains("pendências");
+        let models = overlay.kind == crate::state::OverlayKind::Models;
         let mut keys = vec!["↑↓ navegar"];
+        if models {
+            keys.push("digite filtra");
+            keys.push("⌫ apaga");
+        }
         if memory {
             keys.push("d esquece");
         }
@@ -1588,11 +1785,23 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &ChatState) {
         }
         keys.push("esc fecha");
         let keys = keys.join(" · ");
-        if overlay.items.len() > visible {
+
+        if models && !overlay.query.is_empty() {
+            if overlay.visible.is_empty() {
+                format!(" 0 de {} · {keys} ", overlay.items.len())
+            } else {
+                format!(
+                    " {}/{} de {} · {keys} ",
+                    overlay.selected + 1,
+                    overlay.visible.len(),
+                    overlay.items.len()
+                )
+            }
+        } else if overlay.visible.len() > visible {
             format!(
                 " {}/{} · {keys} ",
                 overlay.selected + 1,
-                overlay.items.len()
+                overlay.visible.len()
             )
         } else {
             format!(" {keys} ")
@@ -1608,19 +1817,26 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &ChatState) {
 
     let block = Block::bordered().title(overlay.title.clone());
     let inner = block.inner(area);
-    // A última linha interna fica reservada às dicas de teclado.
-    let list_height = (inner.height as usize).saturating_sub(1).max(1);
+    let models = overlay.kind == crate::state::OverlayKind::Models;
+    let areas = Layout::vertical([
+        Constraint::Length(if models { 1 } else { 0 }),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let (search_area, list_area, hints_area) = (areas[0], areas[1], areas[2]);
+    let list_height = (list_area.height as usize).max(1);
     let start = overlay
         .selected
         .saturating_sub(list_height.saturating_sub(1));
     let lines: Vec<Line> = overlay
-        .items
+        .visible
         .iter()
         .enumerate()
         .skip(start)
         .take(list_height)
-        .map(|(index, item)| {
-            let style = if index == overlay.selected {
+        .map(|(position, index)| {
+            let style = if position == overlay.selected {
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
@@ -1628,7 +1844,7 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &ChatState) {
             } else {
                 Style::default()
             };
-            Line::from(format!(" {item} ")).style(style)
+            Line::from(format!(" {} ", overlay.items[*index])).style(style)
         })
         .collect();
 
@@ -1639,9 +1855,13 @@ fn draw_overlay(frame: &mut ratatui::Frame<'_>, state: &ChatState) {
     };
 
     frame.render_widget(block, area);
-
-    let [list_area, hints_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    if models {
+        frame.render_widget(
+            Paragraph::new(format!(" busca: {}", overlay.query))
+                .style(Style::default().fg(Color::DarkGray)),
+            search_area,
+        );
+    }
     frame.render_widget(body, list_area);
     frame.render_widget(
         Paragraph::new(hints(overlay, list_height)).style(Style::default().fg(Color::DarkGray)),
@@ -1670,15 +1890,49 @@ mod overlay_hint_tests {
     #[test]
     fn overlay_shows_its_keyboard_hints_and_position() {
         let mut state = ChatState::default();
-        state.open_overlay(
+        state.open_overlay_kind(
+            crate::state::OverlayKind::Models,
             " modelos ",
             (0..40).map(|n| format!("modelo-{n}")).collect(),
+            Vec::new(),
         );
-        let text = overlay_text(&state, 80, 24);
+        let text = overlay_text(&state, 140, 30);
+        assert!(text.contains("busca:"), "{text}");
+        assert!(text.contains("digite filtra"), "{text}");
+        assert!(text.contains("⌫ apaga"), "{text}");
         assert!(text.contains("↑↓ navegar"), "{text}");
         assert!(text.contains("enter aplica"), "{text}");
         assert!(text.contains("esc fecha"), "{text}");
         assert!(text.contains("1/40"), "{text}");
+    }
+
+    #[test]
+    fn overlay_search_shows_visible_of_total_and_empty_state() {
+        let mut state = ChatState::default();
+        state.open_overlay_kind(
+            crate::state::OverlayKind::Models,
+            " modelos ",
+            vec![
+                "openrouter/anthropic/claude-3.5-sonnet".into(),
+                "openrouter/openrouter/auto".into(),
+                "deepseek/deepseek-flash".into(),
+            ],
+            Vec::new(),
+        );
+        for character in "anthropic".chars() {
+            state.overlay_query_push(character);
+        }
+
+        let text = overlay_text(&state, 80, 24);
+        assert!(text.contains("busca: anthropic"), "{text}");
+        assert!(text.contains("1/1 de 3"), "{text}");
+
+        for character in "zzz".chars() {
+            state.overlay_query_push(character);
+        }
+        let text = overlay_text(&state, 80, 24);
+        assert!(text.contains("nada para mostrar"), "{text}");
+        assert!(text.contains("0 de 3"), "{text}");
     }
 
     #[test]
@@ -1713,6 +1967,53 @@ fn status_label(status: Status) -> &'static str {
         Status::Idle => "pronto",
         Status::Streaming => "gerando…",
         Status::Busy => "ocupado",
+    }
+}
+
+#[cfg(test)]
+mod elapsed_tests {
+    use super::*;
+
+    /// Rodapé inteiro numa tela larga: o tempo ao lado do estado é o que
+    /// interessa e ele não muda de posição com o resto.
+    fn details_text(state: &ChatState, now: std::time::Instant) -> String {
+        const WIDTH: u16 = 90;
+        const HEIGHT: u16 = 3;
+        let backend = ratatui::backend::TestBackend::new(WIDTH, HEIGHT);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_details_at(frame, state, "modelo", "prov", frame.area(), now))
+            .unwrap();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn elapsed_time_is_compact() {
+        use std::time::Duration;
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "0s");
+        assert_eq!(format_elapsed(Duration::from_secs(12)), "12s");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2m05s");
+        assert_eq!(format_elapsed(Duration::from_secs(3_725)), "1h02m");
+    }
+
+    #[test]
+    fn state_time_appears_while_streaming_and_never_when_idle() {
+        let now = std::time::Instant::now();
+        let mut state = ChatState::default();
+        assert!(state.turn_elapsed(now).is_none());
+        let idle = details_text(&state, now);
+        assert!(!idle.contains("  ·  0s"), "{idle}");
+
+        state.begin_assistant();
+        let streaming = details_text(&state, std::time::Instant::now());
+        assert!(streaming.contains("gerando…  ·  0s"), "{streaming}");
     }
 }
 
@@ -1803,7 +2104,27 @@ fn transcript_layout_expanded(
 
     for (index, entry) in lines.iter().enumerate() {
         if index > 0 {
-            rows.push(Line::from(""));
+            // Régua de turno: cada resposta nova abre com uma linha tênue de
+            // largura única, no lugar do branco entre entradas. Um glifo só,
+            // para não competir com o texto nem variar com o seu tamanho.
+            const RULE_CELLS: usize = 24;
+            let starts_turn = matches!(
+                entry,
+                ChatEntry::Message {
+                    role: Role::Assistant,
+                    ..
+                }
+            );
+            if starts_turn {
+                let cells = content_width.min(RULE_CELLS);
+                rows.push(Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled("─".repeat(cells), Style::default().fg(Color::DarkGray)),
+                ]));
+            } else {
+                rows.push(Line::from(""));
+            }
+            // Régua é decoração: sem dono, não entra no texto copiado.
             owners.push(None);
         }
 
@@ -1895,7 +2216,7 @@ fn transcript_layout_expanded(
                     "  {}{}{}",
                     " ".repeat(extra),
                     " ".repeat(2 * depth),
-                    if depth > 0 { "└ " } else { "" }
+                    tree_branch(&lines[index..], call_id)
                 );
                 let (glyph, glyph_color) = tool_glyph(name);
                 let (mark, mark_color) = match ok {
@@ -1955,9 +2276,12 @@ fn transcript_layout_expanded(
                 // subchamadas). Toda linha nova aponta para a mesma entrada,
                 // então clicar em qualquer uma delas recolhe o bloco inteiro.
                 if expanded.contains(&index) {
-                    let block_width = content_width.saturating_sub(lead_width);
+                    // Borda lateral na cor da categoria: o bloco aberto ganha
+                    // contorno, e a coluna da borda sai da largura do bloco —
+                    // não da largura do transcript.
+                    let block_width = content_width.saturating_sub(lead_width + 1).max(1);
                     for line in args_rows(arguments, block_width) {
-                        rows.push(indent_line(line, lead_width));
+                        rows.push(outline_line(line, lead_width, glyph_color));
                         owners.push(Some(index));
                     }
                     // O resultado entra abaixo dos argumentos e só quando
@@ -1965,9 +2289,23 @@ fn transcript_layout_expanded(
                     // bloco fica nos argumentos em vez de inventar conteúdo.
                     if ok.is_some() || detail.is_some() {
                         for line in detail_rows(detail.as_deref(), summary, block_width) {
-                            rows.push(indent_line(line, lead_width));
+                            rows.push(outline_line(line, lead_width, glyph_color));
                             owners.push(Some(index));
                         }
+                    }
+                } else if *ok == Some(false) {
+                    let why = detail.as_deref().map(str::trim).filter(|text| !text.is_empty());
+                    let headline = format!("erro · {}", why.unwrap_or_else(|| summary.trim()));
+                    let width = content_width.saturating_sub(lead_width + 1).max(1);
+                    let mut preview = wrap_text(&headline, width);
+                    if preview.len() > 3 {
+                        preview.truncate(2);
+                        preview.push("…".into());
+                    }
+                    for text in preview {
+                        let line = Line::from(Span::styled(text, Style::default().fg(Color::Red)));
+                        rows.push(outline_line(line, lead_width, Color::Red));
+                        owners.push(Some(index));
                     }
                 }
                 continue;
@@ -2129,6 +2467,42 @@ fn indent_line(mut line: Line<'static>, indent: usize) -> Line<'static> {
     let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.append(&mut line.spans);
     Line::from(spans).style(line.style)
+}
+
+/// Linha do bloco aberto de uma tool: o mesmo recuo do cabeçalho, mais a borda
+/// lateral `▏` na cor da categoria, imediatamente antes do texto. Só glifos de
+/// largura 1 e nenhuma coluna nova: quem chama já descontou a borda na quebra.
+fn outline_line(mut line: Line<'static>, indent: usize, color: Color) -> Line<'static> {
+    let mut spans = vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled("▏", Style::default().fg(color)),
+    ];
+    spans.append(&mut line.spans);
+    Line::from(spans).style(line.style)
+}
+
+/// Ramo do nó na árvore de sub-chamadas: `├` enquanto houver irmão do mesmo
+/// pai na run, `└` no último filho. A profundidade vem da contagem de `#` no
+/// `call_id` e o pai é esse id sem o último passo, então irmão é quem tem a
+/// mesma profundidade e o mesmo pai. Só glifos de largura 1.
+fn tree_branch(run: &[ChatEntry], call_id: &str) -> &'static str {
+    let depth = call_id.matches('#').count();
+    if depth == 0 {
+        return "";
+    }
+    let parent = call_id.rsplit_once('#').map(|(head, _)| head);
+    let has_sibling = run
+        .iter()
+        .skip(1)
+        .take_while(|entry| matches!(entry, ChatEntry::Tool { .. }))
+        .any(|entry| match entry {
+            ChatEntry::Tool { call_id: other, .. } => {
+                other.matches('#').count() == depth
+                    && other.rsplit_once('#').map(|(head, _)| head) == parent
+            }
+            _ => false,
+        });
+    if has_sibling { "├ " } else { "└ " }
 }
 
 fn plain_rows(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -2827,6 +3201,11 @@ mod tests {
 
         // Teto rígido de 12 linhas e corte sempre anunciado.
         assert_eq!(body.len(), 12, "{body:?}");
+        // Borda lateral: o bloco aberto é contornado, não empilhado no texto.
+        assert!(
+            body.iter().all(|row| row.trim_start().starts_with('▏')),
+            "{body:?}"
+        );
         assert!(body[11].contains("linhas omitidas"), "{body:?}");
         // Toda linha do bloco é dona do mesmo índice: o clique recolhe tudo.
         assert!(
@@ -2876,11 +3255,11 @@ mod tests {
             .iter()
             .find(|row| row.contains("out ·"))
             .expect("resumo no lugar do corpo");
-        // Recuo do conteúdo: o `└ ` conta como recuo, porque é sob ele que o
+        // Recuo do conteúdo: o `└ `/`├ ` conta como recuo, porque é sob ele que o
         // bloco da subchamada alinha.
         let indent = |row: &str| {
             row.chars()
-                .take_while(|ch| *ch == ' ' || *ch == '└')
+                .take_while(|ch| *ch == ' ' || *ch == '└' || *ch == '├')
                 .count()
         };
 
@@ -3073,6 +3452,30 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("olá")));
     }
 
+    /// Cada resposta nova abre com a régua de turno; a régua tem largura única
+    /// (não segue o tamanho do texto) e não pertence a turno nenhum.
+    #[test]
+    fn each_response_starts_under_a_rule_of_one_width() {
+        let lines = vec![
+            message(Role::User, "oi"),
+            message(Role::Assistant, "olá"),
+            message(Role::User, "de novo"),
+            message(Role::Assistant, "resposta bem mais comprida que a primeira"),
+        ];
+        let rows = transcript_rows(&lines, 60, false, &mut crate::markdown::Cache::default());
+        let texts: Vec<String> = rows.iter().map(row_text).collect();
+        let rules: Vec<&String> = texts.iter().filter(|text| text.contains('─')).collect();
+
+        assert_eq!(rules.len(), 2, "{texts:?}");
+        assert_eq!(rules[0].trim_end(), rules[1].trim_end());
+        for (row, text) in texts.iter().enumerate() {
+            if text.starts_with('●') {
+                assert!(row > 0 && texts[row - 1].contains('─'), "{texts:?}");
+            }
+        }
+        assert!(!texts.iter().any(|text| text.starts_with("❯─")));
+    }
+
     #[test]
     fn user_messages_render_markdown() {
         let lines = vec![message(Role::User, "# Título\n\nisso é **forte**")];
@@ -3109,6 +3512,30 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_tool_displays_its_error_but_not_a_successful_result() {
+        let now = std::time::Instant::now();
+        let tool = |id: &str, ok, detail: &str| ChatEntry::Tool {
+            call_id: id.into(),
+            name: "delegate".into(),
+            summary: "explore".into(),
+            arguments: r#"{"brief":"não mostrar argumentos"}"#.into(),
+            detail: Some(detail.into()),
+            ok: Some(ok),
+            started: now,
+            duration: None,
+        };
+        let lines = [
+            tool("failed", false, "caminho inexistente: docs/teste.md"),
+            tool("success", true, "resultado não expandido"),
+        ];
+        let rows = transcript_rows(&lines, 80, false, &mut crate::markdown::Cache::default());
+        let text = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("erro · caminho inexistente: docs/teste.md"), "{text}");
+        assert!(!text.contains("não mostrar argumentos"), "{text}");
+        assert!(!text.contains("resultado não expandido"), "{text}");
+    }
+
+    #[test]
     fn tool_entries_render_as_a_compact_line() {
         let now = std::time::Instant::now();
         let lines = vec![
@@ -3138,6 +3565,16 @@ mod tests {
     #[test]
     fn subagent_tools_render_indented_under_the_agent_line() {
         let now = std::time::Instant::now();
+        let child = |id: &str, name: &str, summary: &str| ChatEntry::Tool {
+            call_id: id.into(),
+            name: name.into(),
+            summary: summary.into(),
+            arguments: String::new(),
+            detail: None,
+            ok: Some(true),
+            started: now,
+            duration: Some(std::time::Duration::from_millis(300)),
+        };
         let lines = vec![
             ChatEntry::Tool {
                 call_id: "sdd#T1.1".into(),
@@ -3149,16 +3586,8 @@ mod tests {
                 started: now,
                 duration: None,
             },
-            ChatEntry::Tool {
-                call_id: "sdd#T1.1#1.0".into(),
-                name: "read".into(),
-                summary: "src/a.rs".into(),
-                arguments: String::new(),
-                detail: None,
-                ok: Some(true),
-                started: now,
-                duration: Some(std::time::Duration::from_millis(300)),
-            },
+            child("sdd#T1.1#1.0", "read", "src/a.rs"),
+            child("sdd#T1.1#1.1", "search", "fn parse"),
         ];
         let rows = transcript_layout_at(
             &lines,
@@ -3172,15 +3601,23 @@ mod tests {
             .iter()
             .find(|row| row.contains("agent · T1.1"))
             .unwrap();
-        let tool = texts
+        let first = texts
             .iter()
             .find(|row| row.contains("read · src/a.rs"))
             .unwrap();
+        let last = texts
+            .iter()
+            .find(|row| row.contains("search · fn parse"))
+            .unwrap();
         let indent = |row: &str| row.chars().take_while(|ch| *ch == ' ').count();
 
-        // O subagente tem glifo próprio e a tool dele desce um nível.
+        // O subagente tem glifo próprio e as tools dele descem um nível.
         assert!(agent.contains('◇'), "{agent}");
-        assert!(indent(tool) > indent(agent), "{agent:?} vs {tool:?}");
+        assert!(indent(first) > indent(agent), "{agent:?} vs {first:?}");
+        // A árvore separa irmão de último filho na mesma profundidade.
+        assert!(first.contains("├ "), "{first}");
+        assert!(last.contains("└ "), "{last}");
+        assert!(indent(first) == indent(last), "{first:?} vs {last:?}");
     }
 
     #[test]
@@ -3318,7 +3755,7 @@ mod tests {
             state.finish_tool(id, id != "c2", None, None);
         }
 
-        let backend = ratatui::backend::TestBackend::new(120, 1);
+        let backend = ratatui::backend::TestBackend::new(140, 1);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
@@ -3327,12 +3764,12 @@ mod tests {
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let row: String = (0..120).map(|x| buffer[(x, 0)].symbol()).collect();
+        let row: String = (0..140).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(row.contains("⚙ 3 1✗"), "{row}");
-        assert!(row.contains("ctx 28.8k/32k"), "{row}");
+        assert!(row.contains("ctx ███████░ 28.8k/32k"), "{row}");
 
         // A falha do turno é o único pedaço do placar em vermelho.
-        let col = (0..120u16)
+        let col = (0..140u16)
             .find(|&x| buffer[(x, 0)].symbol() == "✗")
             .expect("marcador de falha no placar");
         assert_eq!(buffer[(col, 0)].fg, Color::Red);
@@ -3359,7 +3796,10 @@ mod tests {
         let row: String = (0..65).map(|x| buffer[(x, 0)].symbol()).collect();
         let trimmed = row.trim_end();
         // Em 65 colunas o placar é o primeiro a sair: o contexto fica.
-        assert!(trimmed.ends_with("ctx 28.8k/32k (90%)"), "{trimmed:?}");
+        assert!(
+            trimmed.ends_with("ctx ███████░ 28.8k/32k (90%)"),
+            "esperava contexto com barra, veio: {trimmed:?}"
+        );
         assert!(!row.contains('⚙'), "placar deveria sair primeiro: {row:?}");
     }
 
@@ -3734,7 +4174,7 @@ mod tests {
         let row: String = (0..100).map(|x| buffer[(x, 0)].symbol()).collect();
         let trimmed = row.trim_end();
         assert!(
-            trimmed.ends_with("ctx 12.4k/32k (39%)"),
+            trimmed.ends_with("ctx ███░░░░░ 12.4k/32k (39%)"),
             "esperava contexto alinhado à direita, veio: {trimmed:?}"
         );
         assert!(row.contains("gemini-4"));
@@ -3757,13 +4197,46 @@ mod tests {
         let row: String = (0..65).map(|x| buffer[(x, 0)].symbol()).collect();
         let trimmed = row.trim_end();
         assert!(
-            trimmed.ends_with("ctx 28.8k/32k (90%)"),
+            trimmed.ends_with("ctx ███████░ 28.8k/32k (90%)"),
             "esperava contexto visível mesmo em tela estreita, veio: {trimmed:?}"
         );
         let col = (0..65u16)
             .find(|&x| buffer[(x, 0)].symbol() == "9" && buffer[(x + 1, 0)].symbol() == "0")
             .unwrap();
         assert_eq!(buffer[(col, 0)].fg, Color::Red);
+    }
+
+    #[test]
+    fn draw_details_drops_the_context_bar_before_the_number_when_narrow() {
+        let mut state = ChatState::default();
+        state.set_context(28_800, 32_000);
+
+        let render = |width: u16| {
+            let backend = ratatui::backend::TestBackend::new(width, 1);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw_details(frame, &state, "modelo", "prov", frame.area());
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..width).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+        };
+
+        // Com folga a barra acompanha o número: 90% de 8 colunas são 7 cheias.
+        let wide = render(65);
+        assert!(wide.contains("ctx ███████░ 28.8k/32k (90%)"), "{wide:?}");
+
+        // Estreito: a barra cai antes do número, que continua inteiro.
+        let narrow = render(35);
+        assert!(
+            narrow.trim_end().ends_with("ctx 28.8k/32k (90%)"),
+            "{narrow:?}"
+        );
+        assert!(
+            !narrow.contains('█'),
+            "barra deveria sair antes do número: {narrow:?}"
+        );
     }
 
     #[test]
@@ -3794,6 +4267,41 @@ mod tests {
             .find(|&x| buffer[(x, 0)].symbol() == "7" && buffer[(x + 1, 0)].symbol() == "5")
             .unwrap();
         assert_eq!(buffer[(col, 0)].fg, Color::Yellow);
+    }
+
+    #[test]
+    fn draw_details_shows_effort_beside_model() {
+        let mut state = ChatState::default();
+        state.thinking = tupi_domain::ThinkingMode::High;
+
+        let backend = ratatui::backend::TestBackend::new(100, 1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_details(frame, &state, "modelo", "prov", frame.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..100).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(row.contains("modelo"), "{row:?}");
+        assert!(row.contains("effort high"), "{row:?}");
+    }
+
+    #[test]
+    fn draw_details_hides_effort_when_narrow() {
+        let mut state = ChatState::default();
+        state.thinking = tupi_domain::ThinkingMode::XHigh;
+
+        let backend = ratatui::backend::TestBackend::new(40, 1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_details(frame, &state, "modelo", "prov", frame.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..40).map(|x| buffer[(x, 0)].symbol()).collect();
+        // Em 40 colunas o esforço sai inteiro: nunca sobra texto estourando a linha.
+        assert!(!row.contains("effort"), "{row:?}");
+        assert_eq!(row.chars().count(), 40);
     }
 
     #[test]

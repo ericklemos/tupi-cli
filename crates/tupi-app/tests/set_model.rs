@@ -11,6 +11,23 @@ use tupi_kernel::{
 
 struct EchoModelProvider;
 
+struct LocalModelProvider;
+
+#[async_trait]
+impl Provider for LocalModelProvider {
+    fn id(&self) -> &str {
+        "local"
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(vec!["lfm3-q8".into()])
+    }
+
+    async fn stream_chat(&self, request: ChatRequest) -> Result<ProviderStream, ProviderError> {
+        EchoModelProvider.stream_chat(request).await
+    }
+}
+
 #[async_trait]
 impl Provider for EchoModelProvider {
     fn id(&self) -> &str {
@@ -51,6 +68,23 @@ fn registry(provider: Arc<dyn Provider>) -> ProviderRegistry {
     let registry = ProviderRegistry::new();
     registry.register(provider);
     registry
+}
+
+#[tokio::test]
+async fn set_model_rejects_removed_local_quant() {
+    let app = App::new(
+        registry(Arc::new(LocalModelProvider)),
+        "local",
+        "lfm3-q8".into(),
+        EventBus::new(16),
+    );
+    for model in ["local/lfm3-bf16", "lfm2.5-mini-bf16"] {
+        assert!(
+            app.handle(Command::SetModel { model: model.into() })
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]

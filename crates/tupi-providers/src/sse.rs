@@ -94,6 +94,7 @@ pub fn extract_chunk(payload: &str) -> Result<StreamChunk, ProviderError> {
 
     let reasoning = value
         .pointer("/choices/0/delta/reasoning_content")
+        .or_else(|| value.pointer("/choices/0/delta/reasoning"))
         .and_then(|reasoning| reasoning.as_str())
         .map(str::to_string);
 
@@ -112,6 +113,7 @@ pub fn extract_chunk(payload: &str) -> Result<StreamChunk, ProviderError> {
 
     let cached_tokens = value
         .pointer("/usage/prompt_cache_hit_tokens")
+        .or_else(|| value.pointer("/usage/prompt_tokens_details/cached_tokens"))
         .and_then(|tokens| tokens.as_u64());
 
     let mut tool_calls = Vec::new();
@@ -178,6 +180,13 @@ mod usage_tests {
         let chunk = extract_chunk(payload).unwrap();
         assert_eq!(chunk.prompt_tokens, None);
         assert_eq!(chunk.cached_tokens, None);
+    }
+
+    #[test]
+    fn chunk_reads_cached_tokens_from_prompt_details() {
+        let payload = r#"{"choices":[],"usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens":12}}"#;
+        let chunk = extract_chunk(payload).unwrap();
+        assert_eq!(chunk.cached_tokens, Some(900));
     }
 }
 #[cfg(test)]
@@ -256,6 +265,14 @@ mod tests {
         let chunk = extract_chunk(payload).unwrap();
 
         assert_eq!(chunk.reasoning, None);
+    }
+
+    #[test]
+    fn chunk_reads_reasoning_alias_used_by_openrouter() {
+        let payload = r#"{"choices":[{"delta":{"reasoning":"penso, logo","content":null}}]}"#;
+        let chunk = extract_chunk(payload).unwrap();
+
+        assert_eq!(chunk.reasoning.as_deref(), Some("penso, logo"));
     }
 
     #[test]

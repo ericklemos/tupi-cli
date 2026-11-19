@@ -23,6 +23,9 @@ e `gpt-6-sol`.
 - `openai-plan` — `GET {base}/models` com `chatgpt-account-id` e `originator`
   (`crates/tupi-providers/src/openai_plan.rs:1370`), id lido de `slug`/`id`/
   `model` por `extract_model_ids`.
+- `openrouter` — `GET {base}/models` com Bearer e `parse_models` lendo
+  `data[].id` (`crates/tupi-providers/src/openrouter.rs`); 401 sobe como
+  `Http`. A chave é validada em `GET /key`, porque `/models` é público.
 
 ## Falha
 

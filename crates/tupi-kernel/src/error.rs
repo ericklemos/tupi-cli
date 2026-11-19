@@ -1,5 +1,9 @@
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
+    #[error(
+        "modelo '{model}' não permitido para '{provider}'; configure providers.{provider}.allowed_models em ai.project.json e escolha em /models"
+    )]
+    ModelNotAllowed { provider: String, model: String },
     #[error("falha de rede: {0}")]
     Network(String),
     #[error("erro HTTP {status}: {body}")]

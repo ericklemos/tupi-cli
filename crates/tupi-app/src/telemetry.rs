@@ -591,6 +591,22 @@ impl CommandInfo {
                 extra: None,
                 model: None,
             },
+            Command::SetThinking { mode } => Self {
+                command: "set_thinking".to_string(),
+                request: None,
+                text: Some(mode.as_str().to_string()),
+                workflow: None,
+                extra: None,
+                model: None,
+            },
+            Command::CycleThinking => Self {
+                command: "cycle_thinking".to_string(),
+                request: None,
+                text: None,
+                workflow: None,
+                extra: None,
+                model: None,
+            },
             Command::CancelStream { request_id } => Self {
                 command: "cancel_stream".to_string(),
                 request: Some(*request_id),
@@ -647,12 +663,12 @@ impl CommandInfo {
                 extra: Some(extra.clone()),
                 model: None,
             },
-            Command::Connect { provider } => Self {
+            Command::Connect { provider, .. } => Self {
                 command: "connect".to_string(),
                 request: None,
                 text: None,
                 workflow: None,
-                extra: Some(provider.clone()),
+                extra: crate::app::App::resolve_connect_provider(provider).map(str::to_string),
                 model: None,
             },
             Command::Memory { .. } => Self {
@@ -746,6 +762,7 @@ impl CommandInfo {
                         CommandOutcome::SessionsList { .. } => "sessions_list",
                         CommandOutcome::SessionResumed { .. } => "session_resumed",
                         CommandOutcome::SessionDeleted { .. } => "session_deleted",
+                        CommandOutcome::ThinkingChanged { .. } => "thinking_changed",
                         CommandOutcome::Noop => "noop",
                     }
                     .to_string(),
@@ -778,6 +795,7 @@ impl CommandInfo {
                     | CommandOutcome::SessionReset
                     | CommandOutcome::SessionsList { .. }
                     | CommandOutcome::SessionDeleted { .. }
+                    | CommandOutcome::ThinkingChanged { .. }
                     | CommandOutcome::Noop => {}
                 }
             }
@@ -883,6 +901,7 @@ pub fn provider_error_kind(error: &ProviderError) -> &'static str {
         ProviderError::RateLimited { .. } => "rate_limited",
         ProviderError::QuotaExhausted { .. } => "quota_exhausted",
         ProviderError::InvalidArgument { .. } => "invalid_argument",
+        ProviderError::ModelNotAllowed { .. } => "model_not_allowed",
     }
 }
 
@@ -1256,6 +1275,24 @@ mod tests {
         TelemetryEvent::QueryStarted(QueryStarted {
             query: name.to_string(),
         })
+    }
+
+    #[test]
+    fn connect_command_info_never_carries_the_key() {
+        let info = CommandInfo::new(&Command::Connect {
+            provider: "openrouter".into(),
+            api_key: Some("sk-or-secret".into()),
+        });
+        let json = serde_json::to_string(&info.started()).unwrap();
+        assert!(json.contains(r#""extra":"openrouter""#), "{json}");
+        assert!(!json.contains("sk-or-secret"), "{json}");
+
+        let unknown = CommandInfo::new(&Command::Connect {
+            provider: "sk-or-secret".into(),
+            api_key: None,
+        });
+        let json = serde_json::to_string(&unknown.started()).unwrap();
+        assert!(!json.contains("sk-or-secret"), "{json}");
     }
 
     #[test]

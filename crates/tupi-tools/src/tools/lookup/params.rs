@@ -3,8 +3,9 @@
 //! O lote é heterogêneo: cada item declara `kind` (`symbol`, `skeleton`,
 //! `lines`, `text`, `semantic`, `graph`) e os campos que aquele `kind` exige.
 //! Faltou o campo obrigatório? A recusa nomeia o campo, o item e a alternativa.
-//! `mode` é atalho de op única: o valor é o `kind` e os campos da op vêm na
-//! raiz.
+//! O contrato publicado é `ops: [{kind, ...}]`; `mode` segue aceito pelo parser
+//! como atalho de op única (o valor é o `kind` e os campos da op vêm na raiz),
+//! mas não é anunciado no schema — o atalho sem os campos ficava incompleto.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -408,47 +409,45 @@ fn resolve_op(raw: RawOp, position: usize) -> Result<LookupOp, String> {
 
 /// Schema da tool: um objeto com `ops` (ou `mode`) e um só orçamento.
 pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ops": {
-                    "type": "array",
-                    "description": "Campos por kind: symbol path+symbol, skeleton path, lines path (+start/end ou tail/head), text text (+glob/exclude/alternatives), semantic query, graph symbol (ou só path).",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "kind": { "type": "string", "enum": OP_KINDS },
-                            "path": { "type": "string", "description": "Relativo ao root; em text/semantic é prefixo e, em graph sem `symbol`, é o alvo-arquivo." },
-                            "symbol": { "type": "string", "description": "Simples ou qualificado (Foo::new)." },
-                            "rev": { "type": "string" },
-                            "start": { "type": "integer" },
-                            "end": { "type": "integer" },
-                            "tail": { "type": "integer", "description": "lines: últimas N." },
-                            "head": { "type": "integer", "description": "lines: primeiras N." },
-                            "text": { "type": "string" },
-                            "alternatives": { "type": "array", "items": { "type": "string" } },
-                            "glob": { "type": "string", "description": "text: mantém estes caminhos." },
-                            "exclude": { "type": "string", "description": "text: descarta estes." },
-                            "regex": { "type": "boolean", "description": "Recusado: use alternatives." },
-                            "query": { "type": "string", "description": "semantic: linguagem natural." },
-                            "keywords": { "type": "array", "items": { "type": "string" } },
-                            "detail": { "type": "string", "enum": ["auto", "full", "signatures"] },
-                            "max_results": { "type": "integer" },
-                            "depth": { "type": "integer", "description": "graph: saltos no grafo (1..3)." }
-                        },
-                        "required": ["kind"]
-                    }
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": OP_KINDS,
-                    "description": "Atalho de op única: o kind aqui e os campos da op na raiz (path, symbol, text, query…). Não combine com ops."
-                },
-                "budget_tokens": { "type": "integer" },
-                "repeat": { "type": "string", "enum": ["allow"] }
-            }
-        })
-    }
+    json!({
+        "type": "object",
+        "description": "Formato canônico: `ops` com uma ou mais operações no mesmo orçamento. Cada item declara `kind` e os campos daquele kind. O atalho `mode` segue aceito pelo parser por compatibilidade, mas não é anunciado aqui.",
+        "properties": {
+            "ops": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Uma op por item, `[{kind, ...}, ...]`. Campos por kind: symbol path+symbol, skeleton path, lines path (+start/end ou tail/head), text text (+glob/exclude/alternatives), semantic query, graph symbol (ou só path).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": OP_KINDS },
+                        "path": { "type": "string", "description": "Relativo ao root; em text/semantic é prefixo e, em graph sem `symbol`, é o alvo-arquivo." },
+                        "symbol": { "type": "string", "description": "Simples ou qualificado (Foo::new)." },
+                        "rev": { "type": "string" },
+                        "start": { "type": "integer" },
+                        "end": { "type": "integer" },
+                        "tail": { "type": "integer", "description": "lines: últimas N." },
+                        "head": { "type": "integer", "description": "lines: primeiras N." },
+                        "text": { "type": "string" },
+                        "alternatives": { "type": "array", "items": { "type": "string" } },
+                        "glob": { "type": "string", "description": "text: mantém estes caminhos." },
+                        "exclude": { "type": "string", "description": "text: descarta estes." },
+                        "regex": { "type": "boolean", "description": "Recusado: use alternatives." },
+                        "query": { "type": "string", "description": "semantic: linguagem natural." },
+                        "keywords": { "type": "array", "items": { "type": "string" } },
+                        "detail": { "type": "string", "enum": ["auto", "full", "signatures"] },
+                        "max_results": { "type": "integer" },
+                        "depth": { "type": "integer", "description": "graph: saltos no grafo (1..3)." }
+                    },
+                    "required": ["kind"]
+                }
+            },
+            "budget_tokens": { "type": "integer" },
+            "repeat": { "type": "string", "enum": ["allow"] }
+        },
+        "required": ["ops"]
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -608,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_lists_every_kind_and_requires_it_per_op() {
+    fn the_published_schema_requires_ops_per_op_and_announces_no_incomplete_shortcut() {
         let schema = schema();
         let kinds = schema["properties"]["ops"]["items"]["properties"]["kind"]["enum"]
             .as_array()
@@ -619,10 +618,53 @@ mod tests {
             schema["properties"]["ops"]["items"]["required"],
             json!(["kind"])
         );
-        assert_eq!(
-            schema["properties"]["mode"]["enum"],
-            json!(OP_KINDS)
+        assert_eq!(schema["required"], json!(["ops"]));
+        assert_eq!(schema["properties"]["ops"]["minItems"], json!(1));
+        assert!(
+            schema["properties"].get("mode").is_none(),
+            "o schema não pode anunciar o atalho `mode` sem os campos da op: {}",
+            schema["properties"]
         );
         assert!(schema["properties"]["budget_tokens"].is_object());
+    }
+
+    #[test]
+    fn one_op_and_many_ops_run_from_the_published_contract() {
+        let schema = schema();
+        let root = schema["properties"].as_object().expect("properties da raiz");
+        let item = schema["properties"]["ops"]["items"]["properties"]
+            .as_object()
+            .expect("properties do item");
+
+        let single = json!({ "ops": [{ "kind": "skeleton", "path": "a.rs" }] });
+        let many = json!({
+            "ops": [
+                { "kind": "lines", "path": "a.rs", "start": 2, "end": 9 },
+                { "kind": "text", "text": "lookup", "glob": "crates/**" },
+                { "kind": "graph", "symbol": "new", "depth": 2 }
+            ],
+            "budget_tokens": 800
+        });
+
+        for call in [&single, &many] {
+            for key in call.as_object().expect("chamada objeto").keys() {
+                assert!(root.contains_key(key), "raiz fora do contrato: `{key}`");
+            }
+            for op in call["ops"].as_array().expect("ops array") {
+                for key in op.as_object().expect("op objeto").keys() {
+                    assert!(item.contains_key(key), "campo de op fora do contrato: `{key}`");
+                }
+            }
+        }
+
+        assert_eq!(parse(single).expect("uma op deveria passar").ops.len(), 1);
+        assert_eq!(parse(many).expect("várias ops deveriam passar").ops.len(), 3);
+    }
+
+    #[test]
+    fn the_parser_still_accepts_mode_although_the_schema_does_not_announce_it() {
+        let params = parse(json!({ "mode": "skeleton", "path": "a.rs" }))
+            .expect("mode continua aceito por compatibilidade");
+        assert_eq!(params.single().kind(), OpKind::Skeleton);
     }
 }

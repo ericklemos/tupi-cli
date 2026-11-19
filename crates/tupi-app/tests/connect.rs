@@ -19,12 +19,66 @@ async fn connect_unknown_provider_returns_error() {
 
     let err = app
         .handle(Command::Connect {
-            provider: "desconhecido".into(),
+            provider: "sk-or-secret".into(),
+            api_key: None,
         })
         .await
         .unwrap_err();
 
-    assert!(err.to_string().contains("desconhecido"));
+    assert!(err.to_string().contains("/connect"), "{err}");
+    assert!(
+        !err.to_string().contains("sk-or-secret"),
+        "erro não pode ecoar o token: {err}"
+    );
+}
+
+#[tokio::test]
+async fn connect_openrouter_without_key_asks_for_one() {
+    let app = App::with_tools(
+        ProviderRegistry::new(),
+        "fake",
+        "m".into(),
+        EventBus::new(8),
+        None,
+        ToolRegistry::new(),
+        String::new(),
+    );
+
+    let err = app
+        .handle(Command::Connect {
+            provider: "openrouter".into(),
+            api_key: None,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string().contains("/connect openrouter <api-key>"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn connect_other_provider_with_key_is_refused() {
+    let app = App::with_tools(
+        ProviderRegistry::new(),
+        "fake",
+        "m".into(),
+        EventBus::new(8),
+        None,
+        ToolRegistry::new(),
+        String::new(),
+    );
+
+    let err = app
+        .handle(Command::Connect {
+            provider: "antigravity".into(),
+            api_key: Some("x".into()),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("não aceita chave"), "{err}");
 }
 
 #[test]
@@ -108,8 +162,8 @@ async fn new_app_session_loads_connected_antigravity_and_lists_models() {
     match event {
         tupi_domain::Event::ModelsLoaded { models } => {
             assert!(!models.is_empty());
-            assert!(models.contains(&"gemini-4-hydrogen-high".to_string()));
-            assert!(models.contains(&"gemini-4-argon-high".to_string()));
+            assert!(models.contains(&"antigravity/gemini-4-hydrogen-high".to_string()));
+            assert!(models.contains(&"antigravity/gemini-4-argon-high".to_string()));
         }
         other => panic!("esperava ModelsLoaded, recebeu {other:?}"),
     }
@@ -139,6 +193,7 @@ async fn list_providers_includes_connectable_ids_before_login() {
 
     assert!(ids.contains(&"openai-plan".to_string()), "ids: {ids:?}");
     assert!(ids.contains(&"antigravity".to_string()), "ids: {ids:?}");
+    assert!(ids.contains(&"openrouter".to_string()), "ids: {ids:?}");
     // `deepseek` não tem ramo de login: só entra na lista quando registrado.
     assert!(!ids.contains(&"deepseek".to_string()), "ids: {ids:?}");
 }
@@ -152,6 +207,7 @@ fn connect_accepts_unique_prefix_as_alias() {
         Some("openai-plan")
     );
     assert_eq!(App::resolve_connect_provider("anti"), Some("antigravity"));
+    assert_eq!(App::resolve_connect_provider("openr"), Some("openrouter"));
     assert_eq!(
         App::resolve_connect_provider(" Antigravity "),
         Some("antigravity")

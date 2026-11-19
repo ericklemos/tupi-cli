@@ -45,6 +45,10 @@ impl Tool for DocsTool {
     fn call(&self, _: Value) -> Result<String, ToolError> {
         Ok(String::new())
     }
+    /// Docs stub: só lê.
+    fn effect(&self, _: &Value) -> tupi_kernel::Effect {
+        tupi_kernel::Effect::ReadOnly
+    }
     fn mode_mask(&self) -> ModeMask {
         ModeMask::DOCS
     }
@@ -62,6 +66,10 @@ impl Tool for ExecTool {
     }
     fn call(&self, _: Value) -> Result<String, ToolError> {
         Ok(String::new())
+    }
+    /// Shell: não enumera o que altera.
+    fn effect(&self, _: &Value) -> tupi_kernel::Effect {
+        tupi_kernel::Effect::Opaque
     }
 }
 

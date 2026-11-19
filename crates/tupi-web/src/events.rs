@@ -240,6 +240,10 @@ fn map_event(event: Event, seq: &AtomicU64) -> Vec<WebEvent> {
             seq: next(),
             mode: mode.as_u8(),
         }],
+        // O esforço só é exibido na TUI: o cliente web não tem campo para ele,
+        // então o evento para aqui em vez de inventar um `WebEvent` que o front
+        // não sabe ler.
+        Event::ThinkingChanged { mode: _ } => Vec::new(),
     }
 }
 

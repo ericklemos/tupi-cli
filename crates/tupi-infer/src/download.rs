@@ -6,8 +6,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     D1_BYTES, D1_FILE, D1_MMPROJ_BYTES, D1_MMPROJ_FILE, D1_MMPROJ_SHA256, D1_REPO, D1_SHA256,
-    EMBEDDING_BYTES, EMBEDDING_FILE, EMBEDDING_REPO, EMBEDDING_SHA256, InferError, LFM3_BYTES,
-    LFM3_FILE, LFM3_REPO, LFM3_SHA256, models_dir,
+    EMBEDDING_BYTES, EMBEDDING_FILE, EMBEDDING_REPO, EMBEDDING_SHA256, InferError, models_dir,
 };
 
 #[async_trait]
@@ -58,13 +57,6 @@ pub async fn ensure_embedding_model(
         fetcher,
     )
     .await
-}
-
-pub async fn ensure_generation_model(
-    base: &Path,
-    fetcher: &dyn Fetcher,
-) -> Result<PathBuf, InferError> {
-    ensure_model(base, LFM3_REPO, LFM3_FILE, LFM3_SHA256, LFM3_BYTES, fetcher).await
 }
 
 pub async fn ensure_decider_model(
@@ -168,21 +160,6 @@ mod tests {
         assert!(
             !models_dir(dir.path(), "LiquidAI/LFM2.5-Embedding-350M-GGUF")
                 .join("LFM2.5-Embedding-350M-Q8_0.gguf")
-                .exists()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_bad_generation_download_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let fetcher = StubFetcher {
-            bytes: b"errado".to_vec(),
-        };
-        let result = ensure_generation_model(dir.path(), &fetcher).await;
-        assert!(result.is_err());
-        assert!(
-            !models_dir(dir.path(), "LiquidAI/LFM3-1.7B-GGUF")
-                .join("LFM3-1.7B-Q4_K_M.gguf")
                 .exists()
         );
     }

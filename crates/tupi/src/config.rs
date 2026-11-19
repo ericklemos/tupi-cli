@@ -28,13 +28,11 @@ pub enum ConfigError {
     Missing(&'static str),
 }
 
-/// Provedores que autenticam por assinatura (OAuth) e por isso não exigem
-/// `DEEPSEEK_API_KEY`; cada um tem o próprio modelo padrão.
+/// Modelo padrão dos provedores que não dependem do DeepSeek.
 pub(crate) fn default_model(provider: &str) -> Option<&'static str> {
     match provider {
         "local" => Some("lfm3"),
         tupi_providers::openai_plan::PROVIDER_ID => Some(DEFAULT_OPENAI_PLAN_MODEL),
-        tupi_providers::openrouter::PROVIDER_ID => Some(tupi_providers::openrouter::DEFAULT_MODEL),
         "antigravity" => Some(DEFAULT_ANTIGRAVITY_MODEL),
         _ => None,
     }
@@ -50,6 +48,7 @@ where
 
     let (api_key, default_model) = match default_model(&provider) {
         Some(default_model) => (get(KEY).unwrap_or_default(), default_model),
+        None if provider == tupi_providers::openrouter::PROVIDER_ID => (String::new(), ""),
         None => {
             let key = get(KEY)
                 .filter(|value| !value.trim().is_empty())
@@ -153,7 +152,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(config.provider, "openrouter");
-        assert_eq!(config.model, "openrouter/auto");
+        assert!(config.model.is_empty());
         assert!(config.api_key.is_empty());
     }
 
@@ -214,36 +213,12 @@ mod tests {
     }
     #[test]
     fn summaries_are_enabled_unless_explicitly_off() {
-        assert_eq!(super::summaries_enabled(None), super::LOCAL_MODELS);
-        assert_eq!(super::summaries_enabled(Some("auto")), super::LOCAL_MODELS);
+        assert_eq!(super::summaries_enabled(None), super::MISTRAL);
+        assert_eq!(super::summaries_enabled(Some("auto")), super::MISTRAL);
         assert!(!super::summaries_enabled(Some("off")));
         assert!(!super::summaries_enabled(Some("0")));
     }
 
-    #[cfg(feature = "local-models")]
-    #[test]
-    #[ignore = "requer o GGUF LFM3 verificado"]
-    fn real_generation_model_produces_a_line() {
-        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-            return;
-        };
-        let path = home.join(".tupi/models/LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf");
-        if !path.exists() {
-            return;
-        }
-        let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        if bytes != tupi_infer::LFM3_BYTES {
-            return;
-        }
-        let generator = tupi_infer::LlamaGenerator::load(&path).expect("modelo carrega");
-        let text = tupi_kernel::generate::Generator::generate(
-            &generator,
-            "Resuma em uma linha: A cobranca e mensal.",
-            16,
-        )
-        .expect("geracao");
-        assert!(!text.trim().is_empty());
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -378,12 +353,15 @@ fn download_follows_the_enabled_consumers() {
 }
 
 #[test]
-fn the_decider_is_on_by_default_and_obeys_the_escape() {
-    assert_eq!(decider_enabled(None), MISTRAL);
-    assert_eq!(decider_enabled(Some("auto")), MISTRAL);
+fn the_decider_is_opt_in() {
+    assert!(!decider_enabled(None));
+    assert!(!decider_enabled(Some("auto")));
     assert!(!decider_enabled(Some("off")));
     assert!(!decider_enabled(Some("0")));
     assert!(!decider_enabled(Some("false")));
+    assert_eq!(decider_enabled(Some("on")), MISTRAL);
+    assert_eq!(decider_enabled(Some("1")), MISTRAL);
+    assert_eq!(decider_enabled(Some("true")), MISTRAL);
 }
 
 /// Autoriza baixar o GGUF: docs mantêm o legado; space exige a flag.
@@ -393,9 +371,12 @@ pub const LOCAL_MODELS: bool = cfg!(feature = "local-models");
 /// O decisor d1 só existe quando o mistral.rs entrou no build.
 pub const MISTRAL: bool = cfg!(feature = "local-mistral");
 
-/// O d1 sobe por padrão; a variável só serve para desligar.
+/// O d1 só sobe com opt-in explícito (`TUPI_D1=on|1|true`).
+///
+/// Sem consumidor, o padrão é não gastar ~1,3 GB residentes: enquanto ele não
+/// participa de nenhum turno, a VRAM é mais útil para o modelo de conversa.
 pub fn decider_enabled(value: Option<&str>) -> bool {
-    MISTRAL && !matches!(value.map(str::trim), Some("off" | "0" | "false"))
+    MISTRAL && matches!(value.map(str::trim), Some("on" | "1" | "true"))
 }
 
 pub fn should_download(docs: bool, space: bool) -> bool {
@@ -421,8 +402,5 @@ pub fn docs_embedding_enabled(folders: &[std::path::PathBuf], value: Option<&str
 }
 
 pub fn summaries_enabled(value: Option<&str>) -> bool {
-    // A pasta de documentação deixou de ser condição: quem liga o gerador é a
-    // feature `local-models`, e o download só acontece quando existe consumidor
-    // (a tool `docs`, que por sua vez precisa de pasta declarada).
-    LOCAL_MODELS && !matches!(value.map(str::trim), Some("off" | "0" | "false"))
+    MISTRAL && !matches!(value.map(str::trim), Some("off" | "0" | "false"))
 }

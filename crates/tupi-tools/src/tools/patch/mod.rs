@@ -144,6 +144,85 @@ fn failed_output(output: &proc::Output) -> String {
     }
 }
 
+/// Como o `git apply` falhou. A separação importa: entrada malformada pede
+/// correção do diff; conflito pede reler o arquivo e editar por hash — sem
+/// afrouxar guarda nenhuma, só mudando o próximo passo ensinado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Sintaxe do diff inválida (hunk sem header, contagem errada, ...).
+    Malformed,
+    /// Diff válido, contexto que não casa com o arquivo em disco.
+    Conflict,
+}
+
+/// Marcadores que o `git apply` só emite quando o diff em si está quebrado.
+const MALFORMED_MARKERS: [&str; 7] = [
+    "corrupt patch",
+    "patch fragment without header",
+    "unrecognized input",
+    "No valid patches in input",
+    "git diff header lacks",
+    "bad git-diff",
+    "malformed patch",
+];
+
+impl Failure {
+    fn classify(text: &str) -> Self {
+        if MALFORMED_MARKERS.iter().any(|marker| text.contains(marker)) {
+            Self::Malformed
+        } else {
+            Self::Conflict
+        }
+    }
+}
+
+/// Recusa com próximo passo compatível com o modo: a classe da falha aparece na
+/// mensagem e nada foi escrito (o `--check` roda antes de qualquer escrita).
+fn apply_failure(output: &proc::Output, files: &[String]) -> ToolError {
+    let text = failed_output(output);
+    let scope = if files.len() > 1 {
+        format!(
+            "lote de {} arquivo(s) e atomico, nada foi escrito",
+            files.len()
+        )
+    } else {
+        "nada foi escrito".to_string()
+    };
+    match Failure::classify(&text) {
+        Failure::Malformed => ToolError::InvalidArguments(format!(
+            "patch invalido (sintaxe): {text} — confira o cabecalho diff --git/---/+++ (cada \
+             caminho declarado uma vez) e a contagem de cada @@ -a,b +c,d @@; {scope}. Para mudar \
+             um trecho ja lido use `edit` com expected_hash (symbol+new_body para declaracao)."
+        )),
+        Failure::Conflict => ToolError::InvalidArguments(format!(
+            "patch conflita com o estado atual: {text} — {scope}; releia com `read` e edite \
+             literalmente com `edit` + expected_hash, que valida o hash. Hunk com pouco contexto \
+             falha facil: inclua ~3 linhas de contexto em volta da mudanca."
+        )),
+    }
+}
+
+/// Pares `rename from`/`rename to` do diff, para orientar a validação das
+/// referências depois do rename.
+fn renames(patch: &str) -> Vec<(String, String)> {
+    let mut pending: Option<String> = None;
+    let mut pairs = Vec::new();
+    for line in patch.lines() {
+        let path = |header: &str| {
+            line.strip_prefix(header)
+                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+        };
+        if let Some(from) = path("rename from ") {
+            pending = Some(from);
+        } else if let Some(to) = path("rename to ")
+            && let Some(from) = pending.take()
+        {
+            pairs.push((from, to));
+        }
+    }
+    pairs
+}
+
 fn touched_files(patch: &str) -> Vec<String> {
     let mut files = Vec::new();
     for line in patch.lines() {
@@ -236,8 +315,17 @@ impl Tool for PatchTool {
                 "patch maior que {MAX_PATCH_BYTES} bytes"
             )));
         }
-        if !params.patch.contains("\n@@") && !params.patch.starts_with("@@") {
-            return Err(ToolError::InvalidArguments("patch sem hunk @@".to_string()));
+        // Rename puro (`rename from`/`rename to`) não tem hunk: os caminhos já
+        // passam por `validate_paths`, então exigir `@@` só empurra o modelo
+        // para `patch` inventado ou para fora da tool.
+        let renames = renames(&params.patch);
+        if !params.patch.contains("\n@@") && !params.patch.starts_with("@@") && renames.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "patch sem hunk @@: envie o diff unificado inteiro (diff --git, ---, +++, @@) ou \
+                 edite o trecho com `edit` + expected_hash; rename puro precisa de `rename from` \
+                 e `rename to`"
+                    .to_string(),
+            ));
         }
 
         let root = self
@@ -261,14 +349,11 @@ impl Tool for PatchTool {
         }
         check.push(patch_path.clone());
         let checked = proc::program("git", &check, &root, timeout)?;
+        let files = touched_files(&params.patch);
         if !checked.success {
-            return Err(ToolError::InvalidArguments(format!(
-                "patch nao aplica sobre o estado atual: {}",
-                failed_output(&checked)
-            )));
+            return Err(apply_failure(&checked, &files));
         }
 
-        let files = touched_files(&params.patch);
         let (mut added, mut removed) = stats(&params.patch);
         if params.reverse {
             std::mem::swap(&mut added, &mut removed);
@@ -288,7 +373,7 @@ impl Tool for PatchTool {
             let applied = proc::program("git", &apply, &root, timeout)?;
             if !applied.success {
                 return Err(ToolError::Other(format!(
-                    "falha ao aplicar o patch: {}",
+                    "falha de infraestrutura ao aplicar o patch (o --check passou): {}",
                     failed_output(&applied)
                 )));
             }
@@ -297,10 +382,15 @@ impl Tool for PatchTool {
         let mut body = String::new();
         body.push_str(&format!(
             "\n- arquivos: {}\n- linhas: +{added}/-{removed}\n",
-            files.len()
+            files.len() + renames.len()
         ));
         for file in &files {
             body.push_str(&format!("  - {file}\n"));
+        }
+        for (from, to) in &renames {
+            body.push_str(&format!(
+                "- rename: {from} -> {to} (valide as referencias com `search`/`graph`)\n"
+            ));
         }
         let section = Section {
             heading: format!("### patch — {mode}"),
@@ -474,5 +564,106 @@ new file mode 120000
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "antes\n"
         );
+    }
+
+    fn batch(count: usize) -> String {
+        let mut patch = String::new();
+        for index in 0..count {
+            patch.push_str(&format!(
+                "diff --git a/f{index}.txt b/f{index}.txt\n--- a/f{index}.txt\n+++ b/f{index}.txt\n@@ -1 +1 @@\n-antes\n+depois\n"
+            ));
+        }
+        patch
+    }
+
+    #[test]
+    fn a_blank_context_line_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n\nb\n").unwrap();
+        let patch = "diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ a
+ 
+-b
++B
+";
+        Tool::call(&tool(dir.path()), serde_json::json!({"patch": patch})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "a\n\nB\n"
+        );
+    }
+
+    #[test]
+    fn a_conflict_is_not_reported_as_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "outro\n").unwrap();
+        let error = Tool::call(&tool(dir.path()), serde_json::json!({"patch": diff()}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conflita"), "{error}");
+        assert!(error.contains("edit"), "{error}");
+        assert!(error.contains("expected_hash"), "{error}");
+    }
+
+    #[test]
+    fn a_corrupt_patch_is_reported_as_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "antes\n").unwrap();
+        let patch = "diff --git a/a.txt b/a.txt
+@@ -1 +1 @@
+-antes
++depois
+";
+        let error = Tool::call(&tool(dir.path()), serde_json::json!({"patch": patch}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalido (sintaxe)"), "{error}");
+        assert!(!error.contains("conflita"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_of_45_changes_is_atomic_and_names_the_failing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..45 {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "antes\n").unwrap();
+        }
+        std::fs::write(dir.path().join("f30.txt"), "outro\n").unwrap();
+        let error = Tool::call(&tool(dir.path()), serde_json::json!({"patch": batch(45)}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lote de 45"), "{error}");
+        assert!(error.contains("f30.txt"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f0.txt")).unwrap(),
+            "antes\n",
+            "lote atomico: nada foi escrito"
+        );
+
+        std::fs::write(dir.path().join("f30.txt"), "antes\n").unwrap();
+        let output =
+            Tool::call(&tool(dir.path()), serde_json::json!({"patch": batch(45)})).unwrap();
+        assert!(output.contains("arquivos: 45"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f44.txt")).unwrap(),
+            "depois\n"
+        );
+    }
+
+    #[test]
+    fn a_rename_patch_orients_reference_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("antigo.txt"), "conteudo\n").unwrap();
+        let patch = "diff --git a/antigo.txt b/novo.txt
+similarity index 100%
+rename from antigo.txt
+rename to novo.txt
+";
+        let output = Tool::call(&tool(dir.path()), serde_json::json!({"patch": patch})).unwrap();
+        assert!(dir.path().join("novo.txt").exists(), "{output}");
+        assert!(output.contains("rename: antigo.txt -> novo.txt"), "{output}");
+        assert!(output.contains("search"), "{output}");
     }
 }

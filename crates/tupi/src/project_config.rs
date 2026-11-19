@@ -97,6 +97,13 @@ impl McpServerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    /// Ausente preserva o comportamento padrão do provedor. `[]` bloqueia tudo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+}
+
 /// Configuração do projeto.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfig {
@@ -115,6 +122,11 @@ pub struct ProjectConfig {
     /// fallback para apenas o nome do modelo.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelConfig>,
+    /// Mantém entradas inválidas para que o agente falhe sem acionar o `.ron`.
+    #[serde(default, deserialize_with = "present_json", skip_serializing_if = "Option::is_none")]
+    pub(crate) agents: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderConfig>,
     /// Porta local do dashboard web. Ausente ou zero deixa o SO escolher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard_web_port: Option<u16>,
@@ -130,10 +142,58 @@ pub struct ProjectConfig {
     pub mcp: BTreeMap<String, McpServerConfig>,
 }
 
+fn present_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 pub use crate::lang::Lang;
 /// Pasta de documentação padrão quando `docs_folders` está ausente ou vazio.
 const DEFAULT_DOCS_FOLDER: &str = "docs";
 impl ProjectConfig {
+    pub fn agent_model(&self, agent: &str) -> Result<Option<&str>, String> {
+        let Some(agents) = &self.agents else { return Ok(None) };
+        let agents = agents.as_object().ok_or("ai.project.json: agents deve ser um objeto")?;
+        let Some(entry) = agents.get(agent) else { return Ok(None) };
+        let entry = entry.as_object().ok_or_else(|| {
+            format!("ai.project.json: agents.{agent} deve ser um objeto")
+        })?;
+        entry.get("model").map(|model| {
+            model.as_str().ok_or_else(|| {
+                format!("ai.project.json: agents.{agent}.model deve ser texto")
+            })
+        }).transpose()
+    }
+
+    /// Materializa o padrão do OpenRouter sem descartar campos desconhecidos.
+    pub fn ensure_openrouter_allowed_models(root: &Path) -> Result<bool, ProjectConfigError> {
+        let path = project_path(root);
+        let mut value = editable_project(root, &path)?;
+        let invalid = || ProjectConfigError::NotAnObject { path: path.clone() };
+        let provider_id = tupi_providers::openrouter::PROVIDER_ID;
+        let openrouter = value
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .entry("providers")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .entry(provider_id)
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(invalid)?;
+        if openrouter
+            .get("allowed_models")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Ok(false);
+        }
+        openrouter.insert("allowed_models".into(), serde_json::json!([]));
+        write_project_json(&path, &value)?;
+        Ok(true)
+    }
+
     /// Pastas de documentação resolvidas contra `root`, na ordem do arquivo.
     /// O espaço vetorial local está ligado? Ausente = sim.
     pub fn space_enabled(&self) -> bool {
@@ -181,31 +241,7 @@ impl ProjectConfig {
             return Ok(false);
         }
 
-        let value = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<serde_json::Value>(&text).map_err(|source| {
-                ProjectConfigError::Parse {
-                    path: path.clone(),
-                    source,
-                }
-            })?,
-            // Arquivo ausente nasce com o mesmo fallback de `load_or_create`.
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::to_value(fallback(root)).map_err(|source| {
-                    ProjectConfigError::Serialize {
-                        path: path.clone(),
-                        source,
-                    }
-                })?
-            }
-            Err(source) => {
-                return Err(ProjectConfigError::Read {
-                    path: path.clone(),
-                    source,
-                });
-            }
-        };
-
-        let serde_json::Value::Object(mut object) = value else {
+        let serde_json::Value::Object(mut object) = editable_project(root, &path)? else {
             return Err(ProjectConfigError::NotAnObject { path });
         };
 
@@ -243,16 +279,27 @@ impl ProjectConfig {
             serde_json::json!(context_window),
         );
 
-        let mut text =
-            serde_json::to_string_pretty(&serde_json::Value::Object(object)).map_err(|source| {
-                ProjectConfigError::Serialize {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-        text.push('\n');
-        std::fs::write(&path, text).map_err(|source| ProjectConfigError::Write { path, source })?;
+        write_project_json(&path, &serde_json::Value::Object(object))?;
         Ok(true)
+    }
+}
+
+fn editable_project(root: &Path, path: &Path) -> Result<serde_json::Value, ProjectConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|source| ProjectConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::to_value(fallback(root)).map_err(|source| ProjectConfigError::Serialize {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+        Err(source) => Err(ProjectConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -316,6 +363,125 @@ pub enum ProjectConfigError {
 
 pub fn project_path(root: &Path) -> PathBuf {
     root.join(PROJECT_FILE)
+}
+
+/// Lê a política separadamente para que o fallback de outras configurações
+/// do projeto nunca descarte uma restrição explícita.
+pub fn read_provider_configs(
+    root: &Path,
+) -> Result<BTreeMap<String, ProviderConfig>, ProjectConfigError> {
+    #[derive(Deserialize)]
+    struct ProviderSettings {
+        #[serde(default)]
+        providers: BTreeMap<String, ProviderConfig>,
+    }
+
+    let path = project_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(ProjectConfigError::Read { path, source }),
+    };
+    serde_json::from_str::<ProviderSettings>(&text)
+        .map(|settings| settings.providers)
+        .map_err(|source| ProjectConfigError::Parse { path, source })
+}
+
+#[cfg(test)]
+#[test]
+fn provider_policy_survives_an_invalid_unrelated_project_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project_path(dir.path()),
+        r#"{"name":"p","docs_folders":["../invalid"],"providers":{"deepseek":{"allowed_models":[]}}}"#,
+    )
+    .unwrap();
+
+    assert!(read_project(dir.path()).is_err());
+    assert_eq!(
+        read_provider_configs(dir.path()).unwrap()["deepseek"].allowed_models,
+        Some(vec![])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_provider_policy_is_not_treated_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project_path(dir.path()),
+        r#"{"name":"p","providers":{"deepseek":{"allowed_models":"deepseek-flash"}}}"#,
+    )
+    .unwrap();
+
+    assert!(read_provider_configs(dir.path()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn openrouter_allowlist_initialization_preserves_project_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_path(dir.path());
+    let initial = serde_json::json!({
+        "name": "project",
+        "custom": 42,
+        "providers": {
+            "openrouter": {"custom": true},
+            "deepseek": {"allowed_models": ["deepseek-flash"]}
+        }
+    });
+    std::fs::write(&path, initial.to_string()).unwrap();
+
+    assert!(ProjectConfig::ensure_openrouter_allowed_models(dir.path()).unwrap());
+    let mut expected = initial;
+    expected["providers"]["openrouter"]["allowed_models"] = serde_json::json!([]);
+    let actual: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+
+    expected["providers"]["openrouter"]["allowed_models"] =
+        serde_json::json!(["anthropic/allowed"]);
+    std::fs::write(&path, expected.to_string()).unwrap();
+    assert!(!ProjectConfig::ensure_openrouter_allowed_models(dir.path()).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        expected.to_string()
+    );
+    let project = read_project(dir.path()).unwrap();
+    assert_eq!(
+        project.providers["openrouter"].allowed_models.as_deref(),
+        Some(["anthropic/allowed".into()].as_slice())
+    );
+}
+
+#[test]
+fn agent_models_distinguish_missing_from_invalid() {
+    let path = Path::new(PROJECT_FILE);
+    let config = parse_project(
+        r#"{"name":"p","agents":{"explore":{"model":"local/lfm3"},"writer":{"model":null}}}"#,
+        path,
+    )
+    .unwrap();
+    assert_eq!(config.agent_model("explore"), Ok(Some("local/lfm3")));
+    assert!(config.agent_model("writer").is_err());
+    assert_eq!(
+        serde_json::to_value(&config).unwrap()["agents"]["explore"]["model"],
+        "local/lfm3",
+    );
+    for (text, valid) in [
+        (r#"{"name":"p","agents":{"writer":{"model":42}}}"#, false),
+        (r#"{"name":"p","agents":{"writer":{}}}"#, true),
+        (r#"{"name":"p","agents":{}}"#, true),
+        (r#"{"name":"p"}"#, true),
+        (r#"{"name":"p","agents":null}"#, false),
+    ] {
+        let config = parse_project(text, path).unwrap();
+        if valid {
+            assert_eq!(config.agent_model("writer"), Ok(None));
+        } else {
+            assert!(config.agent_model("writer").is_err());
+        }
+    }
 }
 
 pub fn parse_project(text: &str, path: &Path) -> Result<ProjectConfig, ProjectConfigError> {
@@ -478,7 +644,17 @@ pub fn load_or_create(root: &Path) -> ProjectConfig {
                 path = %path.display(),
                 "configuração do projeto indisponível; usando o nome da pasta"
             );
-            fallback(root)
+            let mut config = fallback(root);
+            // Um erro em outro campo não apaga uma escolha explícita.
+            // Se não dá para ler o JSON, também não dá para presumir ausência.
+            config.agents = match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            {
+                Some(serde_json::Value::Object(mut fields)) => fields.remove("agents"),
+                _ => Some(serde_json::Value::Null),
+            };
+            config
         }
     }
 }
@@ -489,6 +665,8 @@ fn fallback(root: &Path) -> ProjectConfig {
         lang: Some(Lang::from_system()),
         docs_folders: vec![DEFAULT_DOCS_FOLDER.to_string()],
         models: Default::default(),
+        agents: None,
+        providers: BTreeMap::new(),
         dashboard_web_port: None,
         space: None,
         archive: None,
@@ -504,6 +682,10 @@ fn fallback_name(root: &Path) -> String {
 }
 
 fn write_project(path: &Path, config: &ProjectConfig) -> Result<(), ProjectConfigError> {
+    write_project_json(path, config)
+}
+
+fn write_project_json(path: &Path, config: &impl Serialize) -> Result<(), ProjectConfigError> {
     let mut text =
         serde_json::to_string_pretty(config).map_err(|source| ProjectConfigError::Serialize {
             path: path.to_path_buf(),
@@ -524,6 +706,23 @@ mod tests {
 
     fn folder(dir: &Path) -> String {
         dir.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn an_invalid_unrelated_setting_does_not_discard_explicit_agent_models() {
+        let dir = tempdir().unwrap();
+        let path = project_path(dir.path());
+        std::fs::write(
+            &path,
+            r#"{"name":"p","docs_folders":["../invalid"],"agents":{"writer":{"model":"test-api/modelo"}}}"#,
+        )
+        .unwrap();
+        assert!(read_project(dir.path()).is_err());
+        let config = load_or_create(dir.path());
+        assert_eq!(config.agent_model("writer"), Ok(Some("test-api/modelo")));
+        assert_eq!(config.agent_model("explore"), Ok(None));
+        std::fs::write(&path, "{").unwrap();
+        assert!(load_or_create(dir.path()).agent_model("writer").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::unfold;
-use tupi_domain::ToolCall;
+use tupi_domain::{ThinkingMode, ToolCall};
 use tupi_kernel::{
     ChatRequest, Provider, ProviderError, ProviderEvent, ProviderRegistry, ProviderStream,
 };
@@ -317,7 +317,32 @@ pub fn build_body(request: &ChatRequest) -> serde_json::Value {
         body["max_tokens"] = serde_json::json!(max_tokens);
     }
 
+    // Esforço explícito da sessão: `reasoning_effort` é o campo que este
+    // backend aceita (compatível com a API OpenAI); nada de `thinking`
+    // inventado. `auto` fica de fora e o corpo segue como antes da escada.
+    if let Some(effort) = reasoning_effort(request.thinking) {
+        body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+    }
+
     body
+}
+
+/// Traduz o nível da sessão para o `reasoning_effort` do backend.
+///
+/// `auto` (ou `None`, que é o mesmo) devolve `None`: o campo não vai e o
+/// backend aplica o próprio padrão, exatamente como antes da escada existir.
+/// A escada é mais larga que a API num ponto só — não existe "desligado" —,
+/// então `off` vira `minimal`, o menor nível aceito, em vez de omitir o campo
+/// (omitir não desligaria nada, porque o padrão já é raciocinar).
+fn reasoning_effort(thinking: Option<ThinkingMode>) -> Option<&'static str> {
+    match thinking? {
+        ThinkingMode::Auto => None,
+        ThinkingMode::Off => Some("minimal"),
+        ThinkingMode::Low => Some("low"),
+        ThinkingMode::Medium => Some("medium"),
+        ThinkingMode::High => Some("high"),
+        ThinkingMode::XHigh => Some("xhigh"),
+    }
 }
 
 pub fn parse_models(body: &str) -> Result<Vec<String>, ProviderError> {
@@ -446,6 +471,61 @@ mod tests {
 
         let zero = ChatRequest::new("deepseek-flash", vec![Message::user("oi")]).with_max_tokens(0);
         assert!(build_body(&zero).get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn body_omits_reasoning_effort_when_there_is_no_explicit_effort() {
+        let plain = build_body(&ChatRequest::new(
+            "deepseek-flash",
+            vec![Message::user("oi")],
+        ));
+        assert!(plain.get("reasoning_effort").is_none());
+        assert!(plain.get("thinking").is_none());
+
+        // `auto` é o mesmo que não pedir nada: segue sem o campo.
+        let auto = ChatRequest::new("deepseek-flash", vec![Message::user("oi")])
+            .with_thinking(ThinkingMode::Auto);
+        assert!(build_body(&auto).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn body_carries_reasoning_effort_for_every_explicit_level() {
+        let effort = |thinking: ThinkingMode| {
+            let request = ChatRequest::new("deepseek-flash", vec![Message::user("oi")])
+                .with_thinking(thinking);
+            build_body(&request)["reasoning_effort"].clone()
+        };
+
+        assert_eq!(effort(ThinkingMode::Off), serde_json::json!("minimal"));
+        assert_eq!(effort(ThinkingMode::Low), serde_json::json!("low"));
+        assert_eq!(effort(ThinkingMode::Medium), serde_json::json!("medium"));
+        assert_eq!(effort(ThinkingMode::High), serde_json::json!("high"));
+        assert_eq!(effort(ThinkingMode::XHigh), serde_json::json!("xhigh"));
+    }
+
+    #[test]
+    fn body_keeps_reasoning_content_with_tools_even_when_effort_is_off() {
+        let request = ChatRequest::new(
+            "deepseek-flash",
+            vec![
+                Message::user("oi"),
+                Message::assistant_with_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                Message::tool("c1", "resultado"),
+            ],
+        )
+        .with_tools(vec![read_spec()])
+        .with_thinking(ThinkingMode::Off);
+        let body = build_body(&request);
+
+        assert_eq!(body["reasoning_effort"], "minimal");
+        assert_eq!(body["messages"][1]["reasoning_content"], "");
     }
 
     #[test]

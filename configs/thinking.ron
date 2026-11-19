@@ -1,0 +1,10 @@
+// Esforço de raciocínio padrão do repositório, na escada
+// `auto|off|low|medium|high|xhigh` (`crates/tupi-domain/src/thinking.rs`).
+//
+// `auto` omite o campo em todo provider: o Antigravity continua mandando o tier
+// derivado do nome do modelo e o DeepSeek/Responses não recebem esforço. A
+// escolha feita na sessão por `/effort` ou ctrl+t vence este padrão e sobrevive
+// ao restart (redb). Arquivo ausente ou inválido cai em `auto` com aviso no log.
+(
+    effort: "auto",
+)

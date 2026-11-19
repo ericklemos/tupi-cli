@@ -6,4 +6,5 @@ pub mod sdd;
 pub mod selection;
 pub mod state;
 pub mod terminal;
+pub mod theme;
 pub mod workflow;

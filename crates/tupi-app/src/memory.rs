@@ -444,6 +444,7 @@ impl Memory {
                     Ok(ProviderEvent::Started)
                     | Ok(ProviderEvent::Finished(_))
                     | Ok(ProviderEvent::Reasoning(_))
+                    | Ok(ProviderEvent::Notice(_))
                     | Ok(ProviderEvent::ToolCalls(_))
                     | Ok(ProviderEvent::Usage { .. }) => {}
                     Err(_) => return None,

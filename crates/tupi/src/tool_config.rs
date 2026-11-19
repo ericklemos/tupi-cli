@@ -78,10 +78,13 @@ pub fn tools_path(root: &Path) -> PathBuf {
 
 /// Interpreta o texto de `configs/tools.ron`.
 pub fn parse_tools(text: &str, path: &Path) -> Result<ToolConfig, FileConfigError> {
-    let parsed: ToolConfig = ron::from_str(text).map_err(|source| FileConfigError::Parse {
-        path: path.to_path_buf(),
-        source: Box::new(source),
-    })?;
+    let parsed: ToolConfig = ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+        .from_str(text)
+        .map_err(|source| FileConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
     if parsed.max_tool_steps == 0 {
         return Err(FileConfigError::ZeroToolSteps);
     }
@@ -205,7 +208,7 @@ mod tests {
         // somente leitura no modo exec (o perfil default do TUI).
         assert!(exposed.has("write"));
         assert!(exposed.has("patch"));
-        assert!(exposed.has("search"));
+        assert!(exposed.has("lookup"));
         assert!(exposed.has("map"));
         // Todo truncamento manda o modelo chamar a tool de recuperação; ela
         // precisa existir no conjunto núcleo para o corpo omitido ser recuperável.

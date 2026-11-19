@@ -10,6 +10,8 @@
 //! SHARD/SHARDS dividem o corpus por arquivo para caber no teto de tempo.
 //! Ajustes por ambiente: TUPI_SPIKE_MAX, TUPI_SPIKE_BATCH, TUPI_SPIKE_TWINS.
 
+#![cfg(feature = "local-models")]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;

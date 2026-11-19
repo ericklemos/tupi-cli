@@ -58,6 +58,30 @@ pub(crate) fn resolve_thinking_tier(model: &str) -> Option<ThinkingTier> {
     }
 }
 
+use tupi_domain::ThinkingMode;
+
+/// Orcamento de `thinkingConfig` juntando o esforco explicito da sessao com o
+/// tier embutido no nome do modelo.
+///
+/// `auto` (ou `None`, que e o mesmo) preserva o comportamento anterior: o tier
+/// do nome manda e modelo sem tier nao ganha `thinkingConfig`. Qualquer nivel
+/// explicito vence o nome, inclusive para baixo, e `off` remove o
+/// `thinkingConfig` mesmo quando o nome traz tier.
+pub(crate) fn resolve_thinking_budget(
+    model: &str,
+    thinking: Option<ThinkingMode>,
+) -> Option<u64> {
+    match thinking.unwrap_or(ThinkingMode::Auto) {
+        ThinkingMode::Auto => resolve_thinking_tier(model),
+        ThinkingMode::Off => None,
+        ThinkingMode::Low => Some(ThinkingTier::Low),
+        ThinkingMode::Medium => Some(ThinkingTier::Medium),
+        ThinkingMode::High => Some(ThinkingTier::High),
+        ThinkingMode::XHigh => Some(ThinkingTier::XHigh),
+    }
+    .map(ThinkingTier::budget_tokens)
+}
+
 /// Piso de `maxOutputTokens` para modelos Claude.
 ///
 /// O orcamento de thinking sai do mesmo teto de saida (referencia:

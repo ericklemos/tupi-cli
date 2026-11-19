@@ -15,10 +15,11 @@ esta entrega deixa o modelo pronto, não plugado.
 - O slot é de processo: `tupi_providers::decider::slot()` devolve o
   `DeciderSlot`; `slot().get()` é `None` até a carga terminar.
 - No boot, `crates/tupi/src/main.rs` dispara `decider::warm` em background
-  quando o build tem `local-mistral` e `TUPI_D1` não está desligado. O boot não
+  somente com `local-mistral` e `TUPI_D1=on` (ou `1`/`true`). O boot não
   espera: o slot passa de vazio a pronto, e falha de download/carga só gera
   `warn`.
-- `TUPI_D1=off` (ou `0`/`false`) desliga o aquecimento; ausente, liga.
+- O padrão é não aquecer: sem consumidor, o d1 não ocupa ~1,3 GB residentes.
+  `TUPI_D1=off` (ou `0`/`false`) mantém o comportamento desligado;
   `crates/tupi/src/config.rs` (`decider_enabled`) é o gate.
 
 ## Artefatos

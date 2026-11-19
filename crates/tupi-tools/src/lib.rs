@@ -1,6 +1,8 @@
 pub mod archive;
 pub mod space;
 pub mod mcp;
+pub mod subagents;
+mod delegate_batch;
 pub mod verify;
 mod support;
 mod tools;

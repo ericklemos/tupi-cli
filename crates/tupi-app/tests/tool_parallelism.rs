@@ -165,3 +165,43 @@ async fn mutating_calls_stay_serial_in_declared_order() {
         .collect();
     assert_eq!(ids, vec!["c1", "c2"]);
 }
+
+struct BarrierProbe {
+    name: &'static str,
+    state: Arc<AtomicUsize>,
+}
+
+impl Tool for BarrierProbe {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: self.name.into(), description: String::new(), schema: serde_json::json!({"type":"object"}) }
+    }
+    fn effect(&self, _: &serde_json::Value) -> tupi_kernel::Effect {
+        if self.name == "write_probe" { tupi_kernel::Effect::Opaque } else { tupi_kernel::Effect::ReadOnly }
+    }
+    fn call(&self, _: serde_json::Value) -> Result<String, ToolError> {
+        if self.name == "write_probe" { self.state.store(1, Ordering::SeqCst); }
+        Ok(self.state.load(Ordering::SeqCst).to_string())
+    }
+}
+
+#[tokio::test]
+async fn reads_after_write_observe_the_write() {
+    let bus = EventBus::new(64);
+    let mut rx = bus.subscribe();
+    let make = |id: &str, name: &str| ToolCall { id: id.into(), name: name.into(), arguments: "{}".into() };
+    let provider = Arc::new(Scripted::new(vec![
+        vec![Ok(ProviderEvent::ToolCalls(vec![make("r1", "read_probe"), make("w", "write_probe"), make("r2", "read_probe"), make("r3", "read_probe")]))],
+        vec![Ok(ProviderEvent::Text("fim".into()))],
+    ]));
+    let state = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    for name in ["read_probe", "write_probe"] { tools.register(Arc::new(BarrierProbe { name, state: state.clone() })); }
+    let app = App::with_tools(registry(provider), "scripted", "modelo".into(), bus, None, tools, String::new());
+    app.handle(Command::SendMessage { text: "executar".into() }).await.unwrap();
+    loop { match rx.recv().await.unwrap() { Event::StreamFinished { .. } => break, Event::StreamFailed { message, .. } => panic!("{message}"), _ => {} } }
+    let QueryResult::History(history) = app.query(Query::History).await.unwrap() else { panic!("history") };
+    for id in ["r2", "r3"] {
+        let result = history.iter().find(|message| message.tool_call_id.as_deref() == Some(id)).unwrap();
+        assert_eq!(result.content, "1", "{id} leu antes da escrita");
+    }
+}

@@ -8,8 +8,8 @@ A descoberta começa em `map`: o prompt não carrega o repositório.
 
 ## Como o Tupi pensa
 
-- **Local para o que é mecânico** — embedding, resumo e transcrição rodam na
-  máquina, sem sair do projeto.
+- **Local para o que é mecânico** — embedding e resumo rodam na máquina, sem
+  sair do projeto.
 - **API só onde há raciocínio** — o turno principal e o executor do SDD.
 - **Nenhuma liberdade ao modelo** — tools fechadas, root confinado, edição com
   hash, shell de leitura e orçamentos de contexto e de passos.
@@ -65,32 +65,6 @@ O root das leituras é o diretório onde o Tupi foi aberto. A v1 entende AST de
 Rust; arquivos de outras linguagens caem no fallback de conteúdo inteiro,
 limitado pelo mesmo orçamento.
 
-## Transcrição
-
-`tupi transcribe` transcreve áudio na máquina, sem provedor: whisper.cpp para o
-ASR e dois modelos locais menores para segmentação e diarização, baixados sob
-demanda no diretório de dados.
-
-```bash
-tupi transcribe palestra.m4a --timestamps
-tupi transcribe a.wav b.wav --out transcricoes/ --speakers 2
-```
-
-- `--out` aponta o arquivo de saída e, com vários áudios, precisa ser
-  diretório; sem ele o `.txt` fica ao lado do áudio. Dois áudios que gerariam o
-  mesmo arquivo são recusados antes de qualquer trabalho.
-- `--model` aceita `base`, `small`, `medium`, `turbo` e `auto` (o padrão) ou um
-  caminho `.bin`. No `auto` o modelo vem da GPU detectada; se o backend CUDA não
-  subir, a execução avisa e troca o modelo de GPU pelo de CPU.
-- `--language` começa em `pt` (`auto` deixa o whisper decidir), `--speakers`
-  fixa o número de vozes e `--timestamps` prefixa cada linha com o tempo.
-- Os áudios rodam em paralelo até o número de núcleos (no máximo 8), cada um com
-  o seu relatório de decode, ASR e diarização; o comando termina com o resumo e
-  devolve código 1 quando algum arquivo falha.
-
-O subcomando responde antes de abrir o store e a TUI, depende da feature
-`transcribe` e exige `ffmpeg` no `PATH`.
-
 ## Dashboard
 
 `tupi --web` sobe o painel no início da sessão e `/dashboard` o abre durante
@@ -112,8 +86,9 @@ memória, notas de `state`, telemetria recente e os eventos do turno por SSE.
     redb da sessão ou, na primeira execução, um arquivo do disco
     (`antigravity.json` no diretório de estado do Tupi ou
     `antigravity-accounts.json` em `$HOME/opencode`).
-- `git` para `diff`, `why` e `patch`; `curl` para as tools de web; `ffmpeg`
-  para `tupi transcribe`.
+  - `openrouter` — dispensa a chave DeepSeek: a chave da OpenRouter entra por
+    `/connect openrouter <api-key>` e fica no redb.
+- `git` para `diff`, `why` e `patch`; `curl` para as tools de web.
 - Nada mais para os modelos locais: embedder (LFM2.5-Embedding-350M) e gerador
   de resumos (LFM3-1.7B) são baixados sob demanda com a feature `local-models`.
 
@@ -179,9 +154,9 @@ ficam nos arquivos do projeto (`configs/token.ron`, `configs/tools.ron` e
 
 | Variável | Padrão | Efeito |
 |---|---|---|
-| `TUPI_PROVIDER` | `deepseek` | provedor do turno principal e do executor do SDD (`deepseek`, `antigravity`) |
+| `TUPI_PROVIDER` | `deepseek` | provedor do turno principal e do executor do SDD (`deepseek`, `antigravity`, `openrouter`) |
 | `DEEPSEEK_API_KEY` | — | chave da plataforma DeepSeek; obrigatória só no provedor `deepseek` |
-| `TUPI_MODEL` | `deepseek-flash` (`antigravity-gemini-3.8-flash` com `TUPI_PROVIDER=antigravity`) | modelo ativo; o escolhido em `/models` fica no redb e vence a variável |
+| `TUPI_MODEL` | `deepseek-flash` (`antigravity-gemini-3.8-flash` com `TUPI_PROVIDER=antigravity`; `openrouter/auto` com `openrouter`) | modelo ativo; o escolhido em `/models` fica no redb e vence a variável |
 | `DEEPSEEK_MODEL` | — | alternativa a `TUPI_MODEL` quando ele não está definido |
 | `TUPI_LOG` | `info` | filtro do log (`tracing`/`EnvFilter`) |
 | `TUPI_SPACE` | ligado | `off` desliga o índice vetorial local que o `search` usa |
@@ -207,6 +182,10 @@ cargo run -p tupi
 
 # Antigravity: dispensa a chave DeepSeek e usa as credenciais salvas
 TUPI_PROVIDER=antigravity cargo run -p tupi
+
+# OpenRouter: conecte uma vez; a chave fica no redb
+TUPI_PROVIDER=openrouter cargo run -p tupi
+# na TUI: /connect openrouter sk-or-...
 ```
 
 Ou direto no ambiente:
@@ -217,13 +196,16 @@ cargo run -p tupi
 ```
 
 O `.env` é ignorado pelo git. Sem chave no provedor `deepseek` e sem
-credencial salva no `antigravity`, o programa falha antes de abrir a TUI,
-citando o nome da variável.
+credencial salva no `antigravity` ou no `openrouter`, o programa falha antes de
+abrir a TUI, citando o nome da variável.
 
 ## Controles
 
 - **Enter** envia a mensagem; no modal de modelos, troca o modelo ativo
-- **/models** abre o modal com os modelos do provedor atual (consulta `GET /models`)
+- **/models** abre o modal com o catálogo de todos os provedores registrados
+  (consulta `GET /models`); digite para filtrar, `Backspace` apaga o filtro
+- **/connect openrouter <api-key>** valida a chave em `GET /key` e grava no
+  redb; o trecho da chave é mascarado na linha de input
 - **/enable-show-prompts-messages** liga/desliga o debug que mostra no histórico
   o pacote exato de mensagens enviado ao provedor; a escolha fica no redb
 - **Tab** completa o comando sugerido (autocomplete a partir de `/`)

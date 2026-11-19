@@ -15,6 +15,9 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod ledger;
+pub use ledger::{FactsSnapshot, PublishFacts, publish_facts, snapshot_facts};
+
 pub const FACTS_FILE: &str = "facts.jsonl";
 pub const PENDING_FILE: &str = "pending.jsonl";
 pub const READ_ID: &str = "mem-read";
@@ -268,6 +271,7 @@ pub fn record(
     if text.is_empty() {
         return Ok(None);
     }
+    let _lock = ledger::lock(root)?;
     let id = fact_id(text);
     if find(root, &id).is_some() {
         return Ok(None);
@@ -286,6 +290,10 @@ pub fn record(
 
 /// Esquece por tombstone: o id continua bloqueado para o extrator.
 pub fn forget(root: &Path, id: &str) -> std::io::Result<bool> {
+    if !ledger::checked_path(root)?.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = ledger::lock(root)?;
     let Some(mut fact) = find(root, id) else {
         return Ok(false);
     };

@@ -246,8 +246,12 @@ fn docs_directive(root: &Path, folders: &[PathBuf]) -> Option<String> {
         "Documentação de projeto produzida por `archivist`/`scribe` deve ser gravada em: {}{used}. \
          O scribe preenche os arquivos canônicos em `{first_display}/` (`index.md`, `architecture.md`, \
          `business.md`, `conventions.md` e `decisions/`) e o archivist grava regras em \
-         `{first_display}/rules/`. Consulte antes com `docs(action=\"map\")` e reindexe com \
-         `docs(action=\"refresh\")` após escrever. Não grave esses artefatos em `.agents/`.",
+         `{first_display}/rules/`. Gravação é `write`/`write_many` com `expected_hash`; \
+         `docs(action=\"write\")` só aparece quando o modo permite escrita e não substitui a gravação. \
+         Consulta (`docs(action=\"map\")`, `query`, `read`) é leitura pura e não reindexa nada. \
+         Reindexação é passo separado, `docs(action=\"refresh\")`, depois de gravar e nos dois modos: \
+         ela só reconstrói o índice, não escreve nem muda o destino do artefato. \
+         Não grave esses artefatos em `.agents/`.",
         list.join(", ")
     ))
 }

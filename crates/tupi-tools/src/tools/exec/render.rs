@@ -18,6 +18,59 @@ pub(crate) fn clip(text: &str, head: usize, tail: usize) -> String {
     out
 }
 
+/// Teto de blocos de falha de teste expostos por chamada.
+pub(crate) const MAX_FAILURE_BLOCKS: usize = 6;
+
+/// Teto de caracteres por bloco de falha.
+pub(crate) const MAX_FAILURE_CHARS: usize = 1_200;
+
+/// Blocos `---- nome stdout ----` de um `cargo test` vermelho, já com a
+/// mensagem do assert e a localização (`arquivo:linha:coluna`).
+///
+/// O `cargo test` imprime os detalhes *antes* da lista final `failures:`, que
+/// carrega só os nomes: cortar a partir dessa lista devolvia nome sem motivo.
+/// O que passar dos tetos continua na seção de saída completa, recuperável por
+/// `peek`.
+pub(crate) fn failure_blocks(stdout: &str) -> Vec<String> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+
+    while index < lines.len() && blocks.len() < MAX_FAILURE_BLOCKS {
+        if !is_failure_header(lines[index].trim()) {
+            index += 1;
+            continue;
+        }
+
+        let mut block = String::from(lines[index].trim());
+        block.push('\n');
+        index += 1;
+        while index < lines.len() {
+            let trimmed = lines[index].trim();
+            if is_failure_header(trimmed)
+                || trimmed == "failures:"
+                || trimmed.starts_with("test result:")
+            {
+                break;
+            }
+            block.push_str(lines[index].trim_end());
+            block.push('\n');
+            index += 1;
+        }
+
+        let block = block.trim_end();
+        if !block.is_empty() {
+            blocks.push(clip(block, MAX_FAILURE_CHARS, 0));
+        }
+    }
+
+    blocks
+}
+
+fn is_failure_header(line: &str) -> bool {
+    line.starts_with("---- ") && line.ends_with(" stdout ----")
+}
+
 pub(crate) fn finish(
     store: &ResponseStore,
     sections: Vec<Section>,

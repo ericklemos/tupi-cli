@@ -10,7 +10,9 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
             .map(str::trim)
             .filter(|task| !task.is_empty())
             .ok_or_else(|| {
-                ToolError::InvalidArguments("task e obrigatorio quando kind e xtask".to_string())
+                ToolError::InvalidArguments(
+                    "task e obrigatorio quando kind e xtask; para compilar use kind build|check|test|clippy com `package`/`target`".to_string(),
+                )
             })?;
         args.push("xtask".to_string());
         args.push(task.to_string());
@@ -18,7 +20,7 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
     }
     if params.task.is_some() {
         return Err(ToolError::InvalidArguments(
-            "task so vale para kind xtask".to_string(),
+            "task so vale para kind xtask; em build|check|test|clippy use `package` e `target`, e a tarefa do workspace vai por kind xtask".to_string(),
         ));
     }
 
@@ -60,7 +62,7 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
             "doc" => {
                 if params.kind != ExecKind::Test {
                     return Err(ToolError::InvalidArguments(
-                        "target doc so vale para kind test".to_string(),
+                        "target doc so vale para kind test; em build|check|clippy use lib, bins, tests ou all-targets".to_string(),
                     ));
                 }
                 args.push("--doc".to_string());
@@ -68,7 +70,7 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
             name => {
                 if params.kind != ExecKind::Test {
                     return Err(ToolError::InvalidArguments(format!(
-                        "target {name} so vale para kind test; use lib, bins, tests ou all-targets"
+                        "target {name} so vale para kind test; em build|check|clippy use lib, bins, tests ou all-targets, e para rodar um teste de integracao use kind test"
                     )));
                 }
                 args.push("--test".to_string());
@@ -86,7 +88,7 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
         Some(filter) => {
             if params.kind != ExecKind::Test {
                 return Err(ToolError::InvalidArguments(
-                    "filter so vale para kind test".to_string(),
+                    "filter so vale para kind test; em build|check|clippy reduza com `package`/`target` e leia o resultado".to_string(),
                 ));
             }
             args.push("--".to_string());
@@ -97,7 +99,8 @@ pub(crate) fn build_args(params: &ExecParams) -> Result<Vec<String>, ToolError> 
         }
         None if params.exact => {
             return Err(ToolError::InvalidArguments(
-                "exact exige filter".to_string(),
+                "exact exige filter; informe `filter` (nome do teste) junto de `exact: true`"
+                    .to_string(),
             ));
         }
         None => {}

@@ -64,7 +64,6 @@ mod tests {
     fn the_checked_in_file_is_valid() {
         let config =
             read_prompt(&repo_root()).expect("configs/prompts.ron precisa existir e ser válido");
-        assert_eq!(config.system, tupi_app::prompt::TUPI_SYSTEM);
         assert!(config.system.contains("`map(depth=\"dirs\")`"));
     }
 

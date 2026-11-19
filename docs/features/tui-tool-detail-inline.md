@@ -4,9 +4,9 @@ Como a TUI (`crates/tupi-tui`) abre, dentro do próprio transcript, os argumento
 de uma invocação de tool e o corpo do resultado: a linha
 `{glifo} {nome} · {resumo} … {marcador}` continua sendo o **cabeçalho**, e o
 detalhe entra como **linhas extras logo abaixo dele**. O gatilho é o clique na
-linha ou `ctrl+o`. Fechado, o transcript segue exatamente o contrato de
-`docs/features/tui-tool-usage.md` (uma linha por chamada, spinner, duração,
-agrupamento de runs); este arquivo guarda só o que a expansão acrescenta.
+linha ou `ctrl+o`. Fechado, sucesso e chamadas em andamento ficam em uma
+linha. Uma falha mostra logo abaixo uma prévia `erro · …` de até três linhas,
+sem expor os argumentos. Clique ou `ctrl+o` para ver o detalhe.
 
 ## Formato aberto
 
@@ -81,7 +81,7 @@ agrupamento de runs); este arquivo guarda só o que a expansão acrescenta.
 
 ## Invariantes
 
-- **Fechado = uma linha por chamada.** O bloco só **acrescenta** linhas coladas
+- **Fechado = uma linha por chamada sem erro.** O bloco só **acrescenta** linhas coladas
   no cabeçalho; nada é substituído, e as linhas vizinhas ficam idênticas.
 - **Toda linha nova nasce com `owners.push(Some(index))`**, o mesmo índice do
   cabeçalho: é isso que faz clicar numa linha de detalhe recolher o bloco e

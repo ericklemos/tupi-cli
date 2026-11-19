@@ -133,6 +133,16 @@ pub(crate) fn sections_for(
         }
     }
 
+    // O motivo da falha vem junto do veredito: só o nome do teste na primeira
+    // chamada obriga um segundo round trip pelo `peek`.
+    let failures = failure_blocks(&raw.stdout);
+    if let Some(first) = failures.first() {
+        summary.push_str("- falha:\n");
+        summary.push_str("\n\x7e\x7e\x7etext\n");
+        summary.push_str(first);
+        summary.push_str("\n\x7e\x7e\x7e\n");
+    }
+
     for block in diag.errors.iter().take(MAX_ERRORS_SHOWN) {
         summary.push_str("\n\x7e\x7e\x7etext\n");
         summary.push_str(&clip(block, 1_600, 200));

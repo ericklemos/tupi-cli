@@ -19,7 +19,7 @@ use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use tupi_domain::{Message, Role};
+use tupi_domain::{Message, Role, ThinkingMode};
 use tupi_kernel::{ChatRequest, Provider, ProviderError, ProviderEvent, ProviderStream, ToolSpec};
 
 use crate::deepseek::ToolCallAccumulator;
@@ -1026,7 +1026,31 @@ pub fn build_body(request: &ChatRequest) -> Value {
         body["max_output_tokens"] = json!(max_tokens);
     }
 
+    // Esforço explícito da sessão: `reasoning.effort` é o único campo de
+    // raciocínio que esta API conhece, então nada além dele é inventado.
+    if let Some(effort) = reasoning_effort(request.thinking) {
+        body["reasoning"] = json!({ "effort": effort });
+    }
+
     body
+}
+
+/// Traduz o nível da sessão para o `reasoning.effort` da Responses API.
+///
+/// `auto` (ou `None`, que é o mesmo) devolve `None`: o objeto `reasoning` fica
+/// fora do body e o backend aplica o próprio padrão, exatamente como antes da
+/// escada existir. A escada é mais larga que a API num ponto só — não existe
+/// "desligado" —, então `off` vira `minimal`, o menor nível aceito: omitir o
+/// campo não desligaria nada, porque o padrão do backend já é raciocinar.
+fn reasoning_effort(thinking: Option<ThinkingMode>) -> Option<&'static str> {
+    match thinking? {
+        ThinkingMode::Auto => None,
+        ThinkingMode::Off => Some("minimal"),
+        ThinkingMode::Low => Some("low"),
+        ThinkingMode::Medium => Some("medium"),
+        ThinkingMode::High => Some("high"),
+        ThinkingMode::XHigh => Some("xhigh"),
+    }
 }
 
 /// Todo o texto de sistema acumulado, na ordem do diálogo, separado por linha
@@ -2199,6 +2223,32 @@ mod tests {
             ChatRequest::new("gpt-5-codex", vec![Message::user("oi")]).with_max_tokens(512);
 
         assert_eq!(build_body(&request)["max_output_tokens"], json!(512));
+    }
+
+    #[test]
+    fn body_omits_reasoning_when_there_is_no_explicit_effort() {
+        let plain = ChatRequest::new("gpt-5-codex", vec![Message::user("oi")]);
+        assert!(build_body(&plain).get("reasoning").is_none());
+
+        // `auto` é o mesmo que não pedir nada: segue sem o objeto.
+        let auto = ChatRequest::new("gpt-5-codex", vec![Message::user("oi")])
+            .with_thinking(ThinkingMode::Auto);
+        assert!(build_body(&auto).get("reasoning").is_none());
+    }
+
+    #[test]
+    fn body_carries_reasoning_effort_for_every_explicit_level() {
+        let effort = |thinking: ThinkingMode| {
+            let request = ChatRequest::new("gpt-5-codex", vec![Message::user("oi")])
+                .with_thinking(thinking);
+            build_body(&request)["reasoning"]["effort"].clone()
+        };
+
+        assert_eq!(effort(ThinkingMode::Off), json!("minimal"));
+        assert_eq!(effort(ThinkingMode::Low), json!("low"));
+        assert_eq!(effort(ThinkingMode::Medium), json!("medium"));
+        assert_eq!(effort(ThinkingMode::High), json!("high"));
+        assert_eq!(effort(ThinkingMode::XHigh), json!("xhigh"));
     }
 
     fn event(payload: &str) -> StreamEvent {

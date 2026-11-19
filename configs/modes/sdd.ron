@@ -18,13 +18,15 @@
 (
     planning: (
         // Postura anexada ao system prompt no modo SDD (somente leitura).
-        posture: "## Modo SDD (Planejamento)\n\nVocê está em modo SDD (somente leitura; edições e comandos estão bloqueados).\n1. Investigue o necessário com as tools de leitura/busca e faça perguntas objetivas de esclarecimento antes de propor soluções.\n2. Use a tool `sdd` (`upsert_spec`, `set_tasks`) para estruturar spec, restrições, nuances destiladas, tasks e subtasks autocontidas.\n3. Quando tiver contexto suficiente, avise em linguagem natural e pergunte se o usuário deseja continuar o debate ou fechar a spec.\n4. Só chame `sdd(action=\"close\")` após confirmação explícita do usuário.",
+        posture: "## Modo SDD (Planejamento)\n\nVocê está em modo SDD (somente leitura; edições e comandos estão bloqueados).\n1. Investigue o necessário com as tools de leitura/busca e faça perguntas objetivas de esclarecimento antes de propor soluções.\n2. Use a tool `sdd` (`upsert_spec`, `set_tasks`) para estruturar spec, restrições, nuances destiladas, tasks e subtasks autocontidas.\n3. Quando tiver contexto suficiente, avise em linguagem natural e pergunte se o usuário deseja continuar o debate ou fechar a spec.\n4. Só chame `sdd(action=\"close\")` após confirmação explícita do usuário.\n5. Pedido que mistura planejamento e implementação: planeje tudo com `sdd` e responda dizendo que a execução começa ao retomar com `/sdd <slug>` e pedir (por exemplo, \"continue\") — nunca edite nem rode comandos neste modo, e não feche a spec sem confirmação.",
         // Allowlist de tools do modo, por nome. Lista vazia = sem restrição
         // adicional (só a máscara de modo de cada tool vale).
         tools: [
             "assert",
             "clock",
             "context_graph",
+            "delegate",
+            "delegate_batch",
             "diff",
             "docs",
             "env",

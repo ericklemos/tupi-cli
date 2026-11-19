@@ -11,6 +11,7 @@ pub mod sdd_run;
 pub mod sessions;
 pub mod store;
 pub mod telemetry;
+pub mod thinking;
 pub mod workflow;
 
 mod pipeline;

@@ -133,7 +133,7 @@ async fn refresh_models_publishes_the_provider_catalog() {
     assert_eq!(
         next_event(&mut rx).await,
         Event::ModelsLoaded {
-            models: vec!["deepseek-flash".to_string()]
+            models: vec!["estatico/deepseek-flash".to_string()]
         }
     );
 }
@@ -181,8 +181,109 @@ async fn fresh_cache_skips_the_provider() {
     assert_eq!(
         next_event(&mut rx).await,
         Event::ModelsLoaded {
-            models: vec!["cache".to_string()]
+            models: vec!["estatico/cache".to_string()]
         }
+    );
+}
+
+#[tokio::test]
+async fn allowed_models_filter_the_cached_catalog() {
+    let store = Arc::new(Store::open(temp_store("allowed-fresh")).unwrap());
+    store
+        .save_models(
+            "estatico",
+            &["anthropic/blocked".into(), "anthropic/allowed".into()],
+            now_unix(),
+        )
+        .unwrap();
+    let registry = registry(Arc::new(PanicListProvider))
+        .with_allowed_models([("estatico".into(), vec!["anthropic/allowed".into()])].into());
+    let bus = EventBus::new(8);
+    let mut rx = bus.subscribe();
+    let app = App::with_store(registry, "estatico", "modelo".into(), bus, Some(store));
+
+    app.handle(Command::RefreshModels).await.unwrap();
+
+    assert_eq!(
+        next_event(&mut rx).await,
+        Event::ModelsLoaded {
+            models: vec!["estatico/anthropic/allowed".into()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn allowed_models_filter_fetched_models_without_truncating_the_cache() {
+    let store = Arc::new(Store::open(temp_store("allowed-fetch")).unwrap());
+    let registry = registry(Arc::new(StaticProvider))
+        .with_allowed_models([("estatico".into(), vec!["anthropic/allowed".into()])].into());
+    let bus = EventBus::new(8);
+    let mut rx = bus.subscribe();
+    let app = App::with_store(
+        registry,
+        "estatico",
+        "modelo".into(),
+        bus,
+        Some(Arc::clone(&store)),
+    );
+
+    app.handle(Command::RefreshModels).await.unwrap();
+
+    assert_eq!(
+        next_event(&mut rx).await,
+        Event::ModelsLoaded { models: vec![] }
+    );
+    assert_eq!(
+        store.models("estatico").unwrap().unwrap().models,
+        ["deepseek-flash"]
+    );
+}
+
+#[tokio::test]
+async fn openrouter_without_a_list_has_no_models_and_never_queries_the_catalog() {
+    struct OpenRouter;
+
+    #[async_trait]
+    impl Provider for OpenRouter {
+        fn id(&self) -> &str {
+            "openrouter"
+        }
+
+        async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+            panic!("a lista vazia não deve consultar o catálogo")
+        }
+
+        async fn stream_chat(&self, _: ChatRequest) -> Result<ProviderStream, ProviderError> {
+            panic!("um modelo bloqueado não deve alcançar o provedor")
+        }
+    }
+
+    let registry = registry(Arc::new(OpenRouter));
+    let provider = registry.get("openrouter").unwrap();
+    let blocked = provider
+        .stream_chat(ChatRequest::new("openrouter/auto", vec![]))
+        .await;
+    assert!(blocked.is_err());
+
+    let bus = EventBus::new(8);
+    let mut rx = bus.subscribe();
+    let app = App::new(registry, "openrouter", "".into(), bus);
+    assert!(
+        app.handle(Command::SetModel {
+            model: "openrouter/openrouter/auto".into()
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        app.handle(Command::SendMessage { text: "oi".into() })
+            .await
+            .is_err()
+    );
+    app.handle(Command::RefreshModels).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        Event::ModelsLoaded { models: vec![] }
     );
 }
 
@@ -208,7 +309,7 @@ async fn stale_cache_refreshes_and_saves() {
     assert_eq!(
         next_event(&mut rx).await,
         Event::ModelsLoaded {
-            models: vec!["deepseek-flash".to_string()]
+            models: vec!["estatico/deepseek-flash".to_string()]
         }
     );
 
@@ -239,7 +340,7 @@ async fn provider_failure_falls_back_to_stale_cache() {
     assert_eq!(
         next_event(&mut rx).await,
         Event::ModelsLoaded {
-            models: vec!["salvo".to_string()]
+            models: vec!["falha/salvo".to_string()]
         }
     );
 }
@@ -315,9 +416,9 @@ async fn legacy_antigravity_cache_is_invalidated_on_refresh() {
         next_event(&mut rx).await,
         Event::ModelsLoaded {
             models: vec![
-                "gemini-4-hydrogen-high".into(),
-                "gemini-4-argon-high".into(),
-                "gemini-3.8-flash-high".into(),
+                "antigravity/gemini-4-hydrogen-high".into(),
+                "antigravity/gemini-4-argon-high".into(),
+                "antigravity/gemini-3.8-flash-high".into(),
             ]
         }
     );

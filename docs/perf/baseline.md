@@ -133,9 +133,10 @@ Implementado:
    `default = ["local-models", "cuda"]`, `local-models = ["tupi-infer/local-models"]`.
    O default é **igual ao de antes**; a novidade é poder desligar.
 
-**Transcrição não é feature**: `tupi-transcribe` entra em todas as variantes do
-binário e as features `cuda`/`metal`/`vulkan` só escolhem o backend (elas também
-propagam para `tupi-infer`). Gatear transcrição nunca fez parte da entrega.
+**Transcrição (removida)**: `tupi-transcribe` entrava em todas as variantes do
+binário e as features `cuda`/`metal`/`vulkan` só escolhiam o backend. Saiu com o
+`whisper-rs` no [ADR 0012](../decisions/0012-ggml-duplicado.md); o número abaixo
+é histórico.
 
 Observação sobre a sonda de build: a primeira tentativa de `cargo build --release
 -p tupi` estourou 900 s sem terminar. Isso **não** foi atribuído ao perfil: duas

@@ -67,6 +67,16 @@ pub(crate) fn unrecognized_note(tool: &str, query: &str, bytes: usize) -> String
     )
 }
 
+/// Erro de indisponibilidade: a busca não chegou a ser concluída (rede, DNS,
+/// proxy, provedor fora do ar). Isto não é ausência de resultado — quem não
+/// conseguiu perguntar não tem como concluir que o índice está vazio, e a nota
+/// de `NoResults` só vale quando o provedor respondeu.
+pub(crate) fn unavailable_error(detail: impl std::fmt::Display) -> ToolError {
+    ToolError::Other(format!(
+        "indisponibilidade ao consultar o provedor de busca: {detail}. A busca NÃO foi concluída — isto não é ausência de resultado; repita a consulta ou abra uma URL concreta com `fetch`."
+    ))
+}
+
 pub(crate) fn search_hits(
     query: &str,
     locale: Option<&str>,
@@ -80,7 +90,7 @@ pub(crate) fn search_hits(
         url.push_str("&kl=");
         url.push_str(&web::url_encode(locale));
     }
-    let html = web::curl(&url, root)?;
+    let html = web::curl(&url, root).map_err(unavailable_error)?;
     Ok(match web::parse_duckduckgo(&html) {
         web::DuckDuckGoPage::Results(hits) => SearchOutcome::Results(hits),
         web::DuckDuckGoPage::NoResults => SearchOutcome::NoResults,
@@ -221,5 +231,20 @@ mod tests {
             4000,
         );
         assert!(Tool::call(&tool, serde_json::json!({"query": "  "})).is_err());
+    }
+
+    #[test]
+    fn absence_of_hits_and_unavailability_are_labelled_differently() {
+        let no_results = no_results_note("websearch", "consulta");
+        assert!(no_results.contains("0 resultados"));
+        assert!(!no_results.contains("indisponibilidade"));
+        assert!(!no_results.contains("NÃO foi concluída"));
+
+        let unavailable = unavailable_error("dns: host não resolvido").to_string();
+        assert!(unavailable.contains("indisponibilidade"));
+        assert!(unavailable.contains("NÃO foi concluída"));
+        assert!(unavailable.contains("não é ausência de resultado"));
+        assert!(unavailable.contains("fetch"));
+        assert!(!unavailable.contains("0 resultados"));
     }
 }

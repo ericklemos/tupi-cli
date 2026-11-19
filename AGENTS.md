@@ -43,8 +43,8 @@ usuário não pedir (“continue”).
 
 ## 5. Custo: local primeiro, API só para raciocínio
 
-O que é mecânico roda local — embedder de `docs`, gerador de resumos e
-`transcribe` (`local_embedding_enabled`/`docs_embedding_enabled`/
+O que é mecânico roda local — embedder de `docs` e gerador de resumos
+(`local_embedding_enabled`/`docs_embedding_enabled`/
 `summaries_enabled`, `crates/tupi/src/config.rs:311`; slots em
 `crates/tupi/src/local_models.rs:14`). A API fica no turno principal e no
 executor do SDD (`provider`/`model`, `crates/tupi/src/main.rs:22`); não existe

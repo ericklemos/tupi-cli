@@ -461,6 +461,21 @@ o mesmo com `keywords: [\"A\", \"B\"]`.{invitation}"
             if basename.is_empty() {
                 return "comando recusado: comando vazio; informe um comando com o binario na allowlist do projeto".to_string();
             }
+            // Runtime externo (Colab): nao ha tool equivalente e nada aqui executa
+            // o binario. A recusa entrega a verificacao manual reproduzivel, que e
+            // o proximo passo possivel sem ampliar execucao.
+            if basename == "colab" {
+                return format!(
+                    "comando recusado: {command}. O binario `colab` nao roda pelo shell: o runtime externo (Colab) e verificado manualmente, e liberar o binario ampliaria execucao. Verificacao reproduzivel: a tool `env` (kind: vars) mostra plataforma e variaveis da sessao; no navegador, o aviso de runtime desconectado e o passo de reconectar (Connect) sao a prova — repita a mesma checagem depois de reconectar e compare.{invitation}"
+                );
+            }
+            // Build: a alternativa e o tool exec com alvos declarados, com ou sem
+            // `cargo` em shell.allow — a recusa nao convida a editar a lista.
+            if basename == "cargo" {
+                return format!(
+                    "comando recusado: {command}. Fora `cargo fmt`, o cargo pertence a tool exec, que declara os alvos: kind build|check|test|clippy com `package` (sem ele, --workspace), `target` lib|bins|tests|all-targets (nome de teste de integracao so em test), `filter`/`exact` so em kind test e `task` so em kind xtask. Flags do cargo (--release, --features, --offline) nao sao aceitas pela tool.{invitation}"
+                );
+            }
             let hint = native_hint(basename);
             // Binario com tool equivalente nao volta nem por shell.allow: o
             // bloqueio e do binario, entao a recusa nao convida a editar a lista.

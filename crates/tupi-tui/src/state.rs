@@ -1,17 +1,119 @@
 pub use tupi_domain::WORKFLOWS_PREFIX;
 
 use crate::sdd::SDD_COMMAND;
+use tupi_domain::ThinkingMode;
 /// Comando cujo argumento é um id de provedor; o namespace abre depois do espaço.
 pub const CONNECT_COMMAND: &str = "/connect";
+/// Comando cujo argumento é um degrau da escada de esforço.
+pub const EFFORT_COMMAND: &str = "/effort";
 pub const COMMANDS: &[&str] = &[
     "/dashboard",
     "/models",
     "/sessions",
     "/connect",
+    EFFORT_COMMAND,
     "/enable-show-prompts-messages",
     SDD_COMMAND,
     WORKFLOWS_PREFIX,
 ];
+
+/// Texto de `/effort` sem argumento (ou com um nível que o parser não conhece):
+/// mostra o nível atual e a escada aceita. É aviso, não erro, e não abre turno.
+pub fn effort_usage(current: ThinkingMode) -> String {
+    format!(
+        "esforço: {current} — uso: {EFFORT_COMMAND} <{}>",
+        ThinkingMode::canonical_list()
+    )
+}
+
+/// Provedor usado quando `/connect` vem sem argumento (comportamento antigo).
+const DEFAULT_CONNECT_PROVIDER: &str = "antigravity";
+
+/// O token resolve para um provedor que autentica por chave? Usa a mesma
+/// resolução por prefixo único do app, para mascarar também `/connect openr`.
+fn resolves_to_key_based(token: &str) -> bool {
+    let token = token.to_ascii_lowercase();
+    if token.is_empty() {
+        return false;
+    }
+
+    let mut matches = tupi_kernel::CONNECTABLE_PROVIDER_IDS
+        .iter()
+        .filter(|id| id.starts_with(&token));
+    let Some(first) = matches.next() else {
+        return false;
+    };
+    matches.next().is_none() && tupi_kernel::KEY_BASED_PROVIDER_IDS.contains(first)
+}
+
+/// Divide `/connect [provedor [chave]]`. `None` quando a linha não é um
+/// `/connect` válido; a chave é aparada e vazia vira `None`.
+pub fn parse_connect_input(input: &str) -> Option<(String, Option<String>)> {
+    let rest = input.trim().strip_prefix(CONNECT_COMMAND)?;
+    let separates = rest
+        .chars()
+        .next()
+        .is_none_or(|character| character.is_whitespace());
+    if !separates {
+        return None;
+    }
+
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some((DEFAULT_CONNECT_PROVIDER.to_string(), None));
+    }
+
+    match rest.split_once(char::is_whitespace) {
+        Some((provider, key)) => {
+            let key = key.trim();
+            Some((
+                provider.to_string(),
+                (!key.is_empty()).then(|| key.to_string()),
+            ))
+        }
+        None => Some((rest.to_string(), None)),
+    }
+}
+
+/// Esconde a cauda depois do provedor quando o comando é uma forma de
+/// `/connect` que o app aceita (caixa, espaços, tab e prefixo único). A máscara
+/// tem o mesmo número de caracteres para o cursor continuar alinhado; o buffer
+/// não é alterado.
+pub fn mask_connect_secret(input: &str) -> String {
+    let trimmed = input.trim_start();
+    let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let command = &trimmed[..command_end];
+    if !command.to_ascii_lowercase().starts_with(CONNECT_COMMAND) {
+        return input.to_string();
+    }
+
+    let rest = trimmed[command_end..].trim_start();
+    let Some(space) = rest.find(char::is_whitespace) else {
+        return input.to_string();
+    };
+    let provider = &rest[..space];
+    if !resolves_to_key_based(provider) {
+        return input.to_string();
+    }
+
+    let secret = rest[space..].trim_start();
+    if secret.is_empty() {
+        return input.to_string();
+    }
+
+    let secret_start = input.len() - secret.len();
+    let mut masked = String::with_capacity(input.len());
+    masked.push_str(&input[..secret_start]);
+    masked.extend(secret.chars().map(|_| '•'));
+    masked
+}
+
+/// Aviso de comando desconhecido sem ecoar a linha inteira: o primeiro token
+/// pode ser uma chave colada no lugar errado.
+pub fn unknown_command_notice(input: &str) -> String {
+    let token = input.split_whitespace().next().unwrap_or("");
+    format!("comando desconhecido: {token}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
@@ -37,6 +139,23 @@ pub struct Overlay {
     pub ids: Vec<String>,
     pub selected: usize,
     pub kind: OverlayKind,
+    /// Texto de busca; só `Models` o alimenta.
+    pub query: String,
+    /// Índices de `items` que passam pelo filtro, na ordem original.
+    pub visible: Vec<usize>,
+}
+
+/// Recomputed after every query change; selection returns to the first hit.
+fn refilter(overlay: &mut Overlay) {
+    let query = overlay.query.to_lowercase();
+    overlay.visible = overlay
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.to_lowercase().contains(&query))
+        .map(|(index, _)| index)
+        .collect();
+    overlay.selected = 0;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +228,10 @@ pub struct ChatState {
     /// `/connect `. Vem do app no boot: lista fixa aqui inventaria provedor
     /// sem credencial nem modelo.
     pub providers: Vec<String>,
+    /// Esforço de raciocínio da sessão, como o app confirmou no último
+    /// `ThinkingChanged`. `/effort` sem argumento mostra este valor; `auto`
+    /// (o padrão) significa "nenhum provider recebe campo de esforço".
+    pub thinking: ThinkingMode,
     /// Sessão marcada para apagar com o segundo `d`, se houver.
     pub pending_delete: Option<String>,
     /// Índices de `ChatEntry::Tool` com o detalhe aberto. Só estado de UI:
@@ -473,7 +596,10 @@ impl ChatState {
     pub fn selected_id(&self) -> Option<&str> {
         self.overlay
             .as_ref()
-            .and_then(|overlay| overlay.ids.get(overlay.selected))
+            .and_then(|overlay| {
+                let index = overlay.visible.get(overlay.selected)?;
+                overlay.ids.get(*index)
+            })
             .map(String::as_str)
     }
 
@@ -486,6 +612,8 @@ impl ChatState {
     ) {
         self.overlay = Some(Overlay {
             title: title.into(),
+            visible: (0..items.len()).collect(),
+            query: String::new(),
             items,
             ids,
             selected: 0,
@@ -515,8 +643,8 @@ impl ChatState {
         let Some(overlay) = &mut self.overlay else {
             return;
         };
-        if !overlay.items.is_empty() {
-            overlay.selected = (overlay.selected + 1) % overlay.items.len();
+        if !overlay.visible.is_empty() {
+            overlay.selected = (overlay.selected + 1) % overlay.visible.len();
         }
     }
 
@@ -525,12 +653,35 @@ impl ChatState {
         let Some(overlay) = &mut self.overlay else {
             return;
         };
-        if !overlay.items.is_empty() {
+        if !overlay.visible.is_empty() {
             overlay.selected = overlay
                 .selected
                 .checked_sub(1)
-                .unwrap_or(overlay.items.len() - 1);
+                .unwrap_or(overlay.visible.len() - 1);
         }
+    }
+
+    /// Só o modal de modelos tem busca; nos demais a tecla é inerte.
+    pub fn overlay_query_push(&mut self, character: char) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        if overlay.kind != OverlayKind::Models {
+            return;
+        }
+        overlay.query.push(character);
+        refilter(overlay);
+    }
+
+    pub fn overlay_query_pop(&mut self) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        if overlay.kind != OverlayKind::Models {
+            return;
+        }
+        overlay.query.pop();
+        refilter(overlay);
     }
 
     pub fn sessions_delete_pressed(&mut self) -> Option<String> {
@@ -585,7 +736,10 @@ impl ChatState {
     pub fn selected_item(&self) -> Option<&str> {
         self.overlay
             .as_ref()
-            .and_then(|overlay| overlay.items.get(overlay.selected))
+            .and_then(|overlay| {
+                let index = overlay.visible.get(overlay.selected)?;
+                overlay.items.get(*index)
+            })
             .map(String::as_str)
     }
 
@@ -629,6 +783,19 @@ impl ChatState {
                 .filter(|id| id.starts_with(prefix))
                 .map(|id| format!("{CONNECT_COMMAND} {id}"))
                 .filter(|command| command.as_str() != input)
+                .collect()
+        } else if let Some(prefix) = input
+            .strip_prefix(EFFORT_COMMAND)
+            .and_then(|rest| rest.strip_prefix(' '))
+        {
+            // `/effort ` abre a escada inteira: Tab completa o degrau e o rótulo
+            // canônico que entra no input é o mesmo que o parser aceita.
+            ThinkingMode::ALL
+                .iter()
+                .map(|mode| format!("{EFFORT_COMMAND} {}", mode.as_str()))
+                .filter(|command| {
+                    command[EFFORT_COMMAND.len() + 1..].starts_with(prefix) && command.as_str() != input
+                })
                 .collect()
         } else if eligible {
             COMMANDS
@@ -937,6 +1104,106 @@ mod tests {
         );
     }
 
+    fn models_state() -> ChatState {
+        let mut state = ChatState::default();
+        state.open_overlay_kind(
+            OverlayKind::Models,
+            " modelos ",
+            vec![
+                "openrouter/anthropic/claude-3.5-sonnet".into(),
+                "openrouter/openrouter/auto".into(),
+                "deepseek/deepseek-flash".into(),
+            ],
+            vec!["anthropic".into(), "auto".into(), "flash".into()],
+        );
+        state
+    }
+
+    #[test]
+    fn models_search_filters_case_insensitively_and_resets_selection() {
+        let mut state = models_state();
+        state.overlay_next();
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 1);
+
+        for character in "ANTHROPIC".chars() {
+            state.overlay_query_push(character);
+        }
+
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 1);
+        assert_eq!(
+            state.selected_item(),
+            Some("openrouter/anthropic/claude-3.5-sonnet")
+        );
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn models_search_with_provider_prefix_matches_all_models() {
+        let mut state = models_state();
+
+        for character in "openrouter".chars() {
+            state.overlay_query_push(character);
+        }
+
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 2);
+    }
+
+    #[test]
+    fn backspace_restores_the_full_list() {
+        let mut state = models_state();
+
+        for character in "deepseek".chars() {
+            state.overlay_query_push(character);
+        }
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 1);
+
+        for _ in 0.."deepseek".len() {
+            state.overlay_query_pop();
+        }
+
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 3);
+        assert_eq!(state.overlay.as_ref().unwrap().query, "");
+    }
+
+    #[test]
+    fn selected_id_follows_the_filtered_item() {
+        let mut state = models_state();
+
+        for character in "deepseek".chars() {
+            state.overlay_query_push(character);
+        }
+
+        assert_eq!(state.selected_id(), Some("flash"));
+    }
+
+    #[test]
+    fn navigation_wraps_only_the_visible_items() {
+        let mut state = models_state();
+
+        for character in "openrouter".chars() {
+            state.overlay_query_push(character);
+        }
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 2);
+
+        state.overlay_next();
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 1);
+        state.overlay_next();
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 0);
+        state.overlay_prev();
+        assert_eq!(state.overlay.as_ref().unwrap().selected, 1);
+    }
+
+    #[test]
+    fn generic_overlay_ignores_search_keys() {
+        let mut state = ChatState::default();
+        state.open_overlay("modelos", vec!["a".into(), "b".into()]);
+
+        state.overlay_query_push('a');
+
+        assert_eq!(state.overlay.as_ref().unwrap().visible.len(), 2);
+        assert_eq!(state.overlay.as_ref().unwrap().query, "");
+    }
+
     #[test]
     fn overlay_navigation_wraps() {
         let mut state = ChatState::default();
@@ -1140,6 +1407,71 @@ mod tests {
         state.input = "/connect".into();
         state.refresh_suggestions();
         assert!(!state.suggestions_visible());
+    }
+
+    #[test]
+    fn connect_input_splits_provider_and_key() {
+        assert_eq!(
+            parse_connect_input("/connect openrouter sk-or-abc"),
+            Some(("openrouter".into(), Some("sk-or-abc".into())))
+        );
+        assert_eq!(
+            parse_connect_input("/connect openrouter   sk-or-abc  "),
+            Some(("openrouter".into(), Some("sk-or-abc".into())))
+        );
+        assert_eq!(
+            parse_connect_input("/connect openrouter"),
+            Some(("openrouter".into(), None))
+        );
+        assert_eq!(
+            parse_connect_input("/connect"),
+            Some(("antigravity".into(), None))
+        );
+        assert_eq!(parse_connect_input("/connectx openrouter"), None);
+        assert_eq!(parse_connect_input("/models"), None);
+    }
+
+    #[test]
+    fn connect_secret_is_masked_without_touching_the_buffer() {
+        let input = "/connect openrouter sk-or-secret";
+        assert_eq!(
+            mask_connect_secret(input),
+            "/connect openrouter ••••••••••••"
+        );
+        assert_eq!(input, "/connect openrouter sk-or-secret");
+        assert_eq!(mask_connect_secret("/models"), "/models");
+        assert_eq!(
+            mask_connect_secret("/connect openrouter"),
+            "/connect openrouter"
+        );
+    }
+
+    #[test]
+    fn connect_secret_mask_covers_every_accepted_spelling() {
+        for input in [
+            "/connect  openrouter sk-or-secret",
+            " /connect openrouter sk-or-secret",
+            "/connect OpenRouter sk-or-secret",
+            "/connect openr sk-or-secret",
+            "/connect\topenrouter\tsk-or-secret",
+            "/connectx openrouter sk-or-secret",
+        ] {
+            let masked = mask_connect_secret(input);
+            assert!(masked.contains("••••••••••••"), "não mascarou: {masked}");
+            assert!(!masked.contains("sk-or-secret"), "vazou: {masked}");
+        }
+
+        assert_eq!(
+            mask_connect_secret("/conect openrouter sk-or-secret"),
+            "/conect openrouter sk-or-secret"
+        );
+    }
+
+    #[test]
+    fn unknown_command_notice_only_echoes_the_first_token() {
+        let notice = unknown_command_notice("/conect openrouter sk-or-secret");
+        assert!(notice.contains("/conect"), "{notice}");
+        assert!(!notice.contains("sk-or-secret"), "{notice}");
     }
 
     #[test]

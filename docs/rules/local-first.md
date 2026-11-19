@@ -1,7 +1,7 @@
 # Local-first: o mecânico roda local, a API paga só o raciocínio
 
-**Context:** O local cobre hoje três tarefas e só elas: embedding da busca de
-documentação/espaço, resumo de documento e transcrição. Quem liga é o binário,
+**Context:** O local cobre hoje duas tarefas e só elas: embedding da busca de
+documentação/espaço e resumo de documento. Quem liga é o binário,
 nunca o modelo — `local_embedding_enabled`, `docs_embedding_enabled` e
 `summaries_enabled` (`crates/tupi/src/config.rs:311-331`) combinam a feature
 `local-models`, as pastas de `docs_folders`/`space` e o desligamento explícito
@@ -11,9 +11,7 @@ devolvem `Option` (`crates/tupi/src/local_models.rs:14-22`, `:36-44`), o
 consumidor recebe `ToolsOptions.embedder`/`.generator`
 (`crates/tupi-tools/src/lib.rs:52-79`) e a busca lexical é o piso quando não há
 modelo; o resumo é do indexador de `docs` (`process_one_summary`,
-`crates/tupi-tools/src/tools/docs/index.rs:523-584`). `tupi transcribe` responde
-antes de abrir redb e provedor, com inferência no processo local
-(`crates/tupi-transcribe/src/engine.rs:123-131`). Rota remota existe em dois
+`crates/tupi-tools/src/tools/docs/index.rs:523-584`). Rota remota existe em dois
 lugares: o turno principal, cujo `provider`/`model` vem do ambiente e da seleção
 salva (`crates/tupi/src/config.rs:27-59`), e o executor do SDD (`AgentExecutor`,
 `crates/tupi/src/main.rs:22-71`), publicado em `ToolsOptions.sdd_executor`.
