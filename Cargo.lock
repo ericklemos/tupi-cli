@@ -7616,6 +7616,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "tupi-acp",
  "tupi-app",
  "tupi-domain",
  "tupi-infer",
@@ -7632,6 +7633,7 @@ name = "tupi-acp"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tupi-kernel",

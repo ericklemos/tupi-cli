@@ -7,6 +7,7 @@ use tupi_kernel::{CommandBus, EventBus, ProviderRegistry, QueryBus, ToolRegistry
 use tupi_providers::deepseek;
 use tupi_tui::run::BusSet;
 
+mod acp_boot;
 mod agents_config;
 mod config;
 mod docs_scaffold;

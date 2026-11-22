@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 tupi-app.workspace = true
+tupi-acp.workspace = true
 tupi-domain.workspace = true
 tupi-kernel.workspace = true
 tupi-providers.workspace = true
@@ -30,6 +31,7 @@ tracing-subscriber.workspace = true
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 # Alocador global opcional para medir A/B (`crates/tupi/tests/alloc_ab.rs`).
 # Fora da feature `mimalloc` o binário usa o alocador do sistema.
 mimalloc = { version = "0.1", optional = true }
@@ -58,6 +60,3 @@ vulkan = ["local-models", "local-mistral", "tupi-infer/vulkan"]
 # Troca o alocador global por `mimalloc` (opt-in, nunca no default): existe só
 # para o A/B medido em docs/perf/allocator-and-linker.md.
 mimalloc = ["dep:mimalloc"]
-
-[dev-dependencies]
-tempfile.workspace = true
