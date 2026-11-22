@@ -103,7 +103,7 @@ fn alloc_ab() {
     let state = tempfile::tempdir().expect("estado temporario");
     let registry = registry(&root, state.path());
     let map: Arc<dyn Tool> = registry.get("map").expect("tool map");
-    let search: Arc<dyn Tool> = registry.get("search").expect("tool search");
+    let lookup: Arc<dyn Tool> = registry.get("lookup").expect("tool lookup");
 
     let mut lines = vec![format!("ALLOCAB alocador={ALLOCATOR} perfil={PROFILE}")];
 
@@ -133,9 +133,9 @@ fn alloc_ab() {
         let mut best = f64::MAX;
         for _ in 0..WARM_ROUNDS {
             let start = Instant::now();
-            let _ = search
-                .call(json!({"query": query, "repeat": "allow"}))
-                .expect("search quente");
+            let _ = lookup
+                .call(json!({"ops": [{"kind": "semantic", "query": query, "repeat": "allow"}]}))
+                .expect("lookup quente");
             best = best.min(ms(start));
         }
         lines.push(format!("ALLOCAB busca_ms={best:.2} query={query:?}"));
@@ -147,15 +147,15 @@ fn alloc_ab() {
     let mut latencies: Vec<f64> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..THREADS)
             .map(|thread| {
-                let search = Arc::clone(&search);
+                let lookup = Arc::clone(&lookup);
                 scope.spawn(move || {
                     let mut latencies = Vec::with_capacity(CALLS_PER_THREAD);
                     for call in 0..CALLS_PER_THREAD {
                         let query = SEARCH_QUERIES[(thread + call) % SEARCH_QUERIES.len()];
                         let start = Instant::now();
-                        let _ = search
-                            .call(json!({"query": query, "repeat": "allow"}))
-                            .expect("search concorrente");
+                        let _ = lookup
+                            .call(json!({"ops": [{"kind": "semantic", "query": query, "repeat": "allow"}]}))
+                            .expect("lookup concorrente");
                         latencies.push(ms(start));
                     }
                     latencies
@@ -168,7 +168,11 @@ fn alloc_ab() {
             .collect()
     });
     let concurrent_ms = ms(start);
-    latencies.sort_by(|a, b| a.partial_cmp(b).expect("latencia comparavel"));
+    assert!(
+        latencies.iter().all(|latency| latency.is_finite()),
+        "latencia invalida: {latencies:?}"
+    );
+    latencies.sort_by(f64::total_cmp);
     lines.push(format!(
         "ALLOCAB concorrente_ms={concurrent_ms:.1} threads={THREADS} chamadas={} p50_ms={:.2} p95_ms={:.2} max_ms={:.2}",
         latencies.len(),
@@ -188,9 +192,9 @@ fn alloc_ab() {
     for _ in 0..LONG_ROUNDS {
         let _ = map.call(json!({"depth": "dirs"})).expect("map longo");
         for query in SEARCH_QUERIES {
-            let _ = search
-                .call(json!({"query": query, "repeat": "allow"}))
-                .expect("search longo");
+            let _ = lookup
+                .call(json!({"ops": [{"kind": "semantic", "query": query, "repeat": "allow"}]}))
+                .expect("lookup longo");
         }
         rss.push(rss_kb().unwrap_or(0));
     }

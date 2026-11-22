@@ -116,31 +116,29 @@ impl SearchTool {
                 .collect()
         };
         if !repeat_allowed {
+            // `visit_level` lê o ledger compartilhado. Chamá-lo dentro do
+            // comparador deixava o tier mudar no meio do sort quando outra
+            // chamada concorrente gravava no ledger, quebrando a ordem total.
+            let tiers: std::collections::HashMap<usize, u8> = ranked
+                .iter()
+                .map(|&(index, _)| {
+                    let (_, _, ref relative, ref hash) = files[file_indices[index]];
+                    let tier = match self.backtrack.visit_level(
+                        relative,
+                        &snippets[index].qualified_name,
+                        hash,
+                    ) {
+                        crate::backtrack::VisitLevel::BodySeen => 2u8,
+                        crate::backtrack::VisitLevel::SignatureSeen => 1u8,
+                        crate::backtrack::VisitLevel::Unseen
+                        | crate::backtrack::VisitLevel::Frontier => 0u8,
+                    };
+                    (index, tier)
+                })
+                .collect();
             ranked.sort_by(|&(idx_a, score_a), &(idx_b, score_b)| {
-                let (_, _, ref rel_a, ref hash_a) = files[file_indices[idx_a]];
-                let (_, _, ref rel_b, ref hash_b) = files[file_indices[idx_b]];
-                let tier_a =
-                    match self
-                        .backtrack
-                        .visit_level(rel_a, &snippets[idx_a].qualified_name, hash_a)
-                    {
-                        crate::backtrack::VisitLevel::BodySeen => 2u8,
-                        crate::backtrack::VisitLevel::SignatureSeen => 1u8,
-                        crate::backtrack::VisitLevel::Unseen
-                        | crate::backtrack::VisitLevel::Frontier => 0u8,
-                    };
-                let tier_b =
-                    match self
-                        .backtrack
-                        .visit_level(rel_b, &snippets[idx_b].qualified_name, hash_b)
-                    {
-                        crate::backtrack::VisitLevel::BodySeen => 2u8,
-                        crate::backtrack::VisitLevel::SignatureSeen => 1u8,
-                        crate::backtrack::VisitLevel::Unseen
-                        | crate::backtrack::VisitLevel::Frontier => 0u8,
-                    };
-                tier_a
-                    .cmp(&tier_b)
+                tiers[&idx_a]
+                    .cmp(&tiers[&idx_b])
                     .then_with(|| score_b.total_cmp(&score_a))
                     .then_with(|| idx_a.cmp(&idx_b))
             });
