@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/tupi-domain",
     "crates/tupi-kernel",
+    "crates/tupi-acp",
     "crates/tupi-providers",
     "crates/tupi-app",
     "crates/tupi-tui",
@@ -26,6 +27,7 @@ license = "MIT"
 [workspace.dependencies]
 tupi-domain = { path = "crates/tupi-domain" }
 tupi-kernel = { path = "crates/tupi-kernel" }
+tupi-acp = { path = "crates/tupi-acp" }
 tupi-providers = { path = "crates/tupi-providers" }
 tupi-app = { path = "crates/tupi-app" }
 tupi-tui = { path = "crates/tupi-tui" }

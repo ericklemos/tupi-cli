@@ -1,3 +1,4 @@
+pub mod agent;
 mod command;
 pub use command::TranscriptEntry;
 mod error;

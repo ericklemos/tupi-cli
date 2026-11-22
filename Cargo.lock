@@ -7628,6 +7628,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tupi-acp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tupi-kernel",
+]
+
+[[package]]
 name = "tupi-app"
 version = "0.1.0"
 dependencies = [
