@@ -177,3 +177,20 @@ fn no_documentation_folders_is_no_corpus() {
         assert_eq!(config.exists(), text.is_some());
     }
 }
+
+#[test]
+fn large_results_do_not_offer_a_tool_the_agent_does_not_have() {
+    let root = project();
+    for index in 0..5 {
+        std::fs::write(
+            root.path().join(format!("manual/guia-{index}.md")),
+            format!("# Guia {index}\nO motor usa latão.\n"),
+        )
+        .unwrap();
+    }
+    let mut mcp = Mcp::open(root.path());
+    let result = mcp.call(json!({"action":"query","text":"latão","budget_tokens":10}));
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Resposta truncada"), "{text}");
+    assert!(!text.contains("peek"), "{text}");
+}

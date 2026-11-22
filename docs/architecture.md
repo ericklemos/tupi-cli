@@ -3,22 +3,37 @@
 
 ## Camadas
 
-Microkernel + CQRS, em que o binário é o único ponto que conhece todos os
-crates:
+O binário interativo é cliente ACP. Ele abre uma sessão por vez com
+`codex-acp` ou `opencode acp`, usando JSON-RPC v1 por stdio. Não há fallback
+para o fluxo histórico de completions:
 
 | crate | papel |
 |---|---|
 | `tupi-domain` | tipos puros (`Session`, `Message`, `Event`) |
-| `tupi-kernel` | contratos (`Provider`, buses, registry) |
-| `tupi-providers` | um módulo por provedor |
+| `tupi-kernel` | contrato de sessão de agente e contratos históricos do microkernel |
+| `tupi-acp` | catálogo de executáveis, transporte ACP e eventos do agente |
+| `tupi-providers` | adaptadores históricos, fora do binário interativo |
 | `tupi-tools` | AST, orçamento, store/peek, ledger, grafo e as tools |
-| `tupi-app` | handlers de comando/query, loop de tools e eventos |
-| `tupi-tui` | ratatui: envia comandos, reage a eventos |
-| `tupi` | composição: env, registry, tools, app, TUI |
+| `tupi-app` | handlers e loop de tools históricos, fora do fluxo ACP |
+| `tupi-tui` | ratatui: `/acp`, prompts, streaming e decisões de permissão |
+| `tupi` | seleção local, composição da sessão e servidor `tupi-docs` |
 
 ## Fronteiras
 
-- A TUI não conhece o provider; o provider não conhece a TUI.
+- A TUI conhece apenas o contrato de sessão. Modelo, contexto, autenticação
+  e ferramentas próprias pertencem ao agente. A TUI não aprova pedidos
+  recebidos sem interação, nem controla ações não mediadas pelo ACP.
+- Ao abrir a sessão, o Tupi envia o servidor stdio `tupi-docs` em `mcpServers`.
+  Ele só consulta `docs_folders` (`map/query/read`), com índice lexical em
+  memória. A configuração enviada não confirma que o MCP foi conectado.
+- A escolha de `/acp` é local por projeto e guarda apenas o ID; não persiste
+  conversas ACP, nem transporta o histórico ao trocar de agente.
+
+## Fronteiras históricas
+
+As regras abaixo descrevem componentes mantidos no workspace, mas não
+orquestrados pelo binário no modo ACP.
+
 - Efeito colateral (rede, arquivo, banco) fica na borda: `tupi` e `tupi-tools`.
 - O root das leituras de tool é o diretório onde o Tupi foi aberto; caminho que
   escapa dele é recusado.

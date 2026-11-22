@@ -830,7 +830,7 @@ async fn drain_queue(bus: &CommandBus, state: &mut ChatState) -> Option<RequestI
     start_turn(bus, state, text).await
 }
 
-fn scroll_up(state: &mut ChatState, rows: u16) {
+pub(crate) fn scroll_up(state: &mut ChatState, rows: u16) {
     state.scroll = state.scroll.saturating_add(rows);
 }
 
@@ -944,11 +944,16 @@ fn should_toggle_mode(state: &ChatState, key: crossterm::event::KeyEvent) -> Tog
     }
 }
 
-fn scroll_down(state: &mut ChatState, rows: u16) {
+pub(crate) fn scroll_down(state: &mut ChatState, rows: u16) {
     state.scroll = state.scroll.saturating_sub(rows);
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, state: &ChatState, model: &str, provider: &str) {
+pub(crate) fn draw(
+    frame: &mut ratatui::Frame<'_>,
+    state: &ChatState,
+    model: &str,
+    provider: &str,
+) {
     let area = frame.area();
     let compact = area.height < 16 || area.width < 40;
 
@@ -1133,7 +1138,7 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, state: &ChatState, area: Rect
     /// Sessão nova não tem histórico, então o transcript era um retângulo
     /// vazio e a primeira tela não ensinava nada. Estas linhas somem no
     /// primeiro turno.
-    fn empty_state(width: u16) -> Vec<Line<'static>> {
+    fn empty_state(width: u16, acp: bool) -> Vec<Line<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
         let bold_green = Style::default()
             .fg(Color::Green)
@@ -1142,10 +1147,15 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, state: &ChatState, area: Rect
             Span::styled("  ● ", bold_green),
             Span::styled("tupi", bold_green),
         ])];
-        for hint in [
-            "descreva a tarefa ou aponte o caminho de um arquivo",
-            "/ abre os comandos  ·  /workflows lista os procedimentos",
-        ] {
+        let hints = if acp {
+            ["descreva a tarefa para o agente", "/acp escolhe ou troca o agente"]
+        } else {
+            [
+                "descreva a tarefa ou aponte o caminho de um arquivo",
+                "/ abre os comandos  ·  /workflows lista os procedimentos",
+            ]
+        };
+        for hint in hints {
             for piece in wrap_text(hint, (width as usize).saturating_sub(4).max(1)) {
                 lines.push(Line::from(vec![
                     Span::raw("    "),
@@ -1188,7 +1198,7 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, state: &ChatState, area: Rect
 
     if state.lines.is_empty() && !state.processing() {
         frame.render_widget(
-            Paragraph::new(empty_state(content_area.width)),
+            Paragraph::new(empty_state(content_area.width, state.acp_mode)),
             content_area,
         );
         return;
@@ -1335,7 +1345,13 @@ fn draw_composer(frame: &mut ratatui::Frame<'_>, state: &ChatState, area: Rect, 
     if state.input.is_empty() {
         // Enquanto o turno roda `/models` seria recusado, então o placeholder
         // troca a dica de comando pelo que o Enter faz agora.
-        let placeholder = if busy {
+        let placeholder = if state.acp_mode {
+            if busy {
+                "aguarde… (Esc cancela)"
+            } else {
+                "escreva algo…  (/acp troca o agente)"
+            }
+        } else if busy {
             "escreva algo…  (enter enfileira)"
         } else {
             "escreva algo…  (/models modelo · /sdd retoma)"
@@ -1524,6 +1540,20 @@ fn draw_details_at(
     if let Some(notice) = &state.notice {
         let lines = notice_lines(notice, area.width, area.height as usize);
         frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    if state.acp_mode {
+        let label = if model.is_empty() { "sem agente" } else { model };
+        let activity = match state.status {
+            Status::Streaming => " · Esc cancela",
+            Status::Busy => " · abrindo sessão",
+            Status::Idle => "",
+        };
+        frame.render_widget(
+            Paragraph::new(format!("ACP {label}{activity} · /acp troca agente")),
+            area,
+        );
         return;
     }
 

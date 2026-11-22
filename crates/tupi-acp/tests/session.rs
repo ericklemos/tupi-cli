@@ -52,6 +52,21 @@ async fn preserves_session_and_streams() {
 }
 
 #[tokio::test]
+async fn notice_outside_of_turn_is_not_fatal() {
+    let mut session = connect("notice").await.unwrap();
+    assert_eq!(
+        next(&mut session).await,
+        AgentEvent::Notice("tupi-docs indisponível — A sessão continua.".into())
+    );
+    prompt(&session, "primeiro").await;
+    assert_eq!(next(&mut session).await, AgentEvent::Text("um".into()));
+    assert_eq!(
+        next(&mut session).await,
+        AgentEvent::Finished("end_turn".into())
+    );
+}
+
+#[tokio::test]
 async fn permission_is_never_implicit() {
     let mut session = connect("permission").await.unwrap();
     prompt(&session, "primeiro").await;

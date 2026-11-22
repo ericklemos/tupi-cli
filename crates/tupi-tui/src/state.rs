@@ -208,6 +208,7 @@ pub struct ContextUsage {
 pub struct ChatState {
     pub lines: Vec<ChatEntry>,
     pub input: String,
+    pub(crate) acp_mode: bool,
     pub status: Status,
     pub mode: tupi_kernel::AgentMode,
     pub scroll: u16,

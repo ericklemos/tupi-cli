@@ -28,7 +28,7 @@ pub struct DocsTool {
     folders: Vec<PathBuf>,
     writable: bool,
     written: Arc<std::sync::Mutex<Vec<DocsWrite>>>,
-    store: Arc<ResponseStore>,
+    store: Option<Arc<ResponseStore>>,
     #[allow(dead_code)]
     ledger: Option<Arc<DeliveryLedger>>,
     embedder: Option<Arc<EmbedderSlot>>,
@@ -113,7 +113,7 @@ impl DocsTool {
             folders,
             writable: false,
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
-            store,
+            store: Some(store),
             ledger: Some(ledger),
             embedder,
             generator,
@@ -129,10 +129,7 @@ impl DocsTool {
             folders,
             writable: false,
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
-            store: Arc::new(ResponseStore::new(
-                std::time::Duration::from_secs(120),
-                1024 * 1024,
-            )),
+            store: None,
             ledger: None,
             embedder: None,
             generator: None,
@@ -239,7 +236,7 @@ impl Tool for DocsTool {
                     .index
                     .map_sections(path.as_deref(), max_files.unwrap_or(200));
                 Ok(render_sections(
-                    &self.store,
+                    self.store.as_deref(),
                     sections,
                     budget_tokens.unwrap_or(self.default_budget_tokens),
                 ))
@@ -290,7 +287,7 @@ impl Tool for DocsTool {
                     return Ok("nenhum trecho de documentação corresponde à consulta.".to_string());
                 }
                 Ok(render_sections(
-                    &self.store,
+                    self.store.as_deref(),
                     sections,
                     budget_tokens.unwrap_or(self.default_budget_tokens),
                 ))
@@ -304,7 +301,7 @@ impl Tool for DocsTool {
                 let path = normalize_read_path(&path)?;
                 match self.index.read_lines(&path, start, end)? {
                     Some(text) => Ok(render_sections(
-                        &self.store,
+                        self.store.as_deref(),
                         vec![Section {
                             heading: format!("## {path}"),
                             body: text,
@@ -349,7 +346,7 @@ impl Tool for DocsTool {
                     if created { "sim" } else { "não" }
                 );
                 Ok(render_sections(
-                    &self.store,
+                    self.store.as_deref(),
                     vec![Section {
                         heading: format!("### docs — write `{relative}`"),
                         body,
@@ -361,7 +358,7 @@ impl Tool for DocsTool {
             DocsParams::Refresh => {
                 let refresh = DocsRefresh::from(report);
                 Ok(render_sections(
-                    &self.store,
+                    self.store.as_deref(),
                     vec![Section {
                         heading: "### docs — refresh".to_string(),
                         body: refresh.summary(),
@@ -379,7 +376,7 @@ impl Tool for DocsTool {
                     text.push_str("\n- gerador: carregando/ausente");
                 }
                 Ok(render_sections(
-                    &self.store,
+                    self.store.as_deref(),
                     vec![Section {
                         heading: "### docs — status".to_string(),
                         body: text,
@@ -424,12 +421,12 @@ impl Tool for DocsTool {
     }
 }
 
-fn render_sections(store: &ResponseStore, sections: Vec<Section>, budget: usize) -> String {
+fn render_sections(store: Option<&ResponseStore>, sections: Vec<Section>, budget: usize) -> String {
     let selection = select(&sections, budget);
     let handle = if selection.omitted.is_empty() {
         None
     } else {
-        Some(store.insert(selection.omitted_body()))
+        store.map(|store| store.insert(selection.omitted_body()))
     };
     render(&selection, handle.as_deref())
 }

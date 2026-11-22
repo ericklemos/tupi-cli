@@ -174,7 +174,7 @@ pub async fn open(spec: ProcessSpec, cwd: &Path, docs: McpStdio) -> Result<Agent
             .setup_request(
                 "initialize",
                 json!({
-                    "protocolVersion": 1, "clientCapabilities": {}
+                    "protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}}}
                 }),
             )
             .await?;
@@ -306,6 +306,11 @@ async fn handle(
     let active =
         params["sessionId"] == session && turn.request.is_some() && turn.cancelled.is_none();
     let event = match (msg["method"].as_str(), msg.get("id")) {
+        (Some("session/update"), None)
+            if params["sessionId"] == session && params["update"]["sessionUpdate"] == "notice" =>
+        {
+            notice(&params["update"])
+        }
         (Some("session/update"), None) if active => update(&params["update"]),
         (Some("session/request_permission"), Some(id)) if active => {
             let options = params["options"]
@@ -374,6 +379,18 @@ async fn handle(
         _ => None,
     };
     Ok(event)
+}
+
+fn notice(update: &Value) -> Option<AgentEvent> {
+    let title = update["title"].as_str().filter(|title| !title.is_empty())?;
+    let text = match update["description"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+    {
+        Some(description) => format!("{title} — {description}"),
+        None => title.to_owned(),
+    };
+    Some(AgentEvent::Notice(text))
 }
 
 fn update(update: &Value) -> Option<AgentEvent> {

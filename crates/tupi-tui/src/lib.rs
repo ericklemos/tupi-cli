@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod clipboard;
 pub mod markdown;
 pub mod metrics;

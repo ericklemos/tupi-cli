@@ -25,7 +25,7 @@ impl Sandbox {
         self.dir.path()
     }
 
-    /// O arquivo que `Store::open` cria no boot normal da TUI.
+    /// O arquivo que o boot antigo de providers criava.
     fn store(&self) -> PathBuf {
         self.home().join(".tupi").join("tupi.redb")
     }
@@ -84,20 +84,20 @@ fn install_never_creates_the_local_store() {
     );
 }
 
-/// Guarda dos testes acima: prova que este ambiente realmente não tem chave e
-/// que o caminho da TUI continua exigindo uma.
+/// O ambiente não tem chave de provider nem um terminal interativo.
 #[test]
-fn the_same_environment_without_the_subcommand_asks_for_the_key() {
+fn boot_without_a_terminal_does_not_access_the_old_provider_store() {
     let sandbox = Sandbox::new();
 
     let output = sandbox.run(&[]);
 
-    assert!(!output.status.success(), "o boot normal deveria falhar");
+    assert!(!output.status.success(), "sem TTY, a TUI não pode abrir");
     assert!(
-        stderr(&output).contains("DEEPSEEK_API_KEY"),
-        "esperava o erro de chave ausente, veio: {}",
+        !stderr(&output).contains("DEEPSEEK_API_KEY"),
+        "o startup ACP não deve exigir chave: {}",
         stderr(&output)
     );
+    assert!(!sandbox.store().exists());
 }
 
 #[test]

@@ -63,6 +63,15 @@ if mode == "auth":
     send({"id": create["id"], "error": {"code": -32000, "message": "private-fixture"}})
     sys.exit()
 result(create, {"sessionId": "main"})
+if mode == "notice":
+    assert init["params"]["clientCapabilities"]["session"]["notices"] == {}
+    send({
+        "method": "session/update",
+        "params": {"sessionId": "main", "update": {
+            "sessionUpdate": "notice", "severity": "warning",
+            "title": "tupi-docs indisponível", "description": "A sessão continua.",
+        }},
+    })
 
 first = receive()
 assert first["method"] == "session/prompt"

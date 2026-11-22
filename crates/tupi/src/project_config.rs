@@ -167,6 +167,7 @@ impl ProjectConfig {
     }
 
     /// Materializa o padrão do OpenRouter sem descartar campos desconhecidos.
+    #[cfg(test)]
     pub fn ensure_openrouter_allowed_models(root: &Path) -> Result<bool, ProjectConfigError> {
         let path = project_path(root);
         let mut value = editable_project(root, &path)?;

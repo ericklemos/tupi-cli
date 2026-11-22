@@ -9,26 +9,15 @@ name = "tupi"
 path = "src/main.rs"
 
 [dependencies]
-tupi-app.workspace = true
 tupi-acp.workspace = true
-tupi-domain.workspace = true
 tupi-kernel.workspace = true
-tupi-providers.workspace = true
 tupi-tui.workspace = true
-tupi-web.workspace = true
-tupi-store.workspace = true
 tupi-tools.workspace = true
-tupi-infer = { workspace = true, default-features = false }
 anyhow.workspace = true
 async-trait.workspace = true
-futures-util.workspace = true
-dotenvy.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
-ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -37,21 +26,8 @@ tempfile.workspace = true
 mimalloc = { version = "0.1", optional = true }
 
 [features]
-# Uma feature por família de IA local; fora delas o binário não tem IA nenhuma.
-#
-# - `local-models`: embedder (espaço vetorial e docs). Resumos usam `local-mistral`.
-# - `local-mistral`: provedor `local/lfm3` no `/models`, servido pelo
-#   `mistral.rs` no próprio processo (CPU por padrão). Pesa o build: traz o
-#   motor `mistral.rs` junto.
-# - `cuda`/`metal`/`vulkan`: backend de GPU. Cada uma implica as duas acima,
-#   porque GPU sem inferência compilada não serve para nada.
-#
-# O default é o build leve de CPU: `cargo build` compila `local-models` sem
-# backend de GPU nenhum. GPU é opt-in explícito (`--features cuda`), porque
-# `llama.cpp` com CUDA exige toolkit e host compatível — quem só quer inferência
-# em CPU não paga por isso. Build sem IA local é
-# `cargo build -p tupi --no-default-features`.
-default = ["local-models", "local-mistral"]
+# Apenas os testes legados podem ativar inferência local.
+default = []
 local-models = ["tupi-infer/local-models"]
 local-mistral = ["tupi-providers/local-mistral"]
 cuda = ["local-models", "local-mistral", "tupi-infer/cuda", "tupi-providers/local-mistral-cuda"]
@@ -60,3 +36,11 @@ vulkan = ["local-models", "local-mistral", "tupi-infer/vulkan"]
 # Troca o alocador global por `mimalloc` (opt-in, nunca no default): existe só
 # para o A/B medido em docs/perf/allocator-and-linker.md.
 mimalloc = ["dep:mimalloc"]
+
+[dev-dependencies]
+futures-util.workspace = true
+ron.workspace = true
+tupi-app.workspace = true
+tupi-domain.workspace = true
+tupi-infer = { workspace = true, default-features = false }
+tupi-providers.workspace = true
