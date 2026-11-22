@@ -38,7 +38,9 @@ inteiro. A busca lexical roda localmente, sem embeddings ou escrita no
 projeto. O agente decide quando consultar. O Tupi não altera seu prompt ou
 configuração global.
 
-Pedidos de permissão que chegam pelo ACP exigem decisão na TUI. O sandbox e
+Pedidos de permissão que chegam pelo ACP exigem decisão na TUI. Use
+**Page Up / Page Down** para revisar a operação antes de escolher; o Tupi
+oferece somente decisões pontuais, não permissões permanentes. O sandbox e
 as ferramentas nativas continuam sob a política do agente. O dashboard, o SDD
 e os subagentes do antigo runtime do Tupi não fazem parte do fluxo ACP.
 

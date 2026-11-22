@@ -28,7 +28,7 @@ impl AgentBackend for Runtime {
             .collect()
     }
 
-    async fn open(&self, id: &str, remember: bool) -> Result<AgentSession, String> {
+    async fn open(&self, id: &str) -> Result<AgentSession, String> {
         let id = AgentId::parse(id).ok_or_else(|| "agente desconhecido".to_owned())?;
         let agent = agents_on_path()
             .into_iter()
@@ -38,7 +38,7 @@ impl AgentBackend for Runtime {
             executable: self.tupi.clone(),
             args: vec!["__mcp-docs".into(), self.root.as_os_str().to_owned()],
         };
-        let session = tupi_acp::open(agent.process, &self.root, docs)
+        tupi_acp::open(agent.process, &self.root, docs)
             .await
             .map_err(|error| {
                 if matches!(error, AcpError::AuthRequired) {
@@ -46,12 +46,13 @@ impl AgentBackend for Runtime {
                 } else {
                     error.to_string()
                 }
-            })?;
-        if remember {
-            save_preference(&self.state, &self.root, id)
-                .map_err(|error| format!("não foi possível salvar a preferência ACP: {error}"))?;
-        }
-        Ok(session)
+            })
+    }
+
+    fn remember(&self, id: &str) -> Result<(), String> {
+        let id = AgentId::parse(id).ok_or_else(|| "agente desconhecido".to_owned())?;
+        save_preference(&self.state, &self.root, id)
+            .map_err(|error| format!("não foi possível salvar a preferência ACP: {error}"))
     }
 }
 
@@ -78,7 +79,11 @@ pub async fn run(root: PathBuf, state: PathBuf, cli: Option<AgentId>) -> anyhow:
             id.installation()
         ));
     }
-    if crate::project_config::read_docs_folders(&root).is_err() {
+    if tupi_tools::ScopedDocsRoot::open_root(&root)
+        .map_err(anyhow::Error::from)
+        .and_then(|root| crate::project_config::read_docs_folders(&root))
+        .is_err()
+    {
         notices.push("tupi-docs indisponível: confira docs_folders em ai.project.json.".into());
     }
     let tupi =

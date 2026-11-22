@@ -3065,7 +3065,7 @@ fn find_single_star(characters: &[char], from: usize) -> Option<usize> {
 /// o cursor não andava e a tecla espaço parecia não ter efeito até a letra
 /// seguinte. Aqui a quebra continua preferindo fim de palavra (o espaço fica
 /// no fim da linha anterior), mas todo espaço conta coluna.
-fn wrap_input(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_input(text: &str, width: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthChar;
 
     let width = width.max(1);

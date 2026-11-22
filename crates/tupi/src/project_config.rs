@@ -618,27 +618,31 @@ fn validate_mcp(
 }
 
 /// Lê só a configuração pública do acervo; não cria defaults ou arquivos.
-pub fn read_docs_folders(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub fn read_docs_folders(root: &tupi_tools::ScopedDocsRoot) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::Read;
+
     #[derive(Deserialize)]
     struct Documentation {
         #[serde(default)]
         docs_folders: Vec<PathBuf>,
     }
-    let path = project_path(root);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
+    let file = match root.open_regular(Path::new(PROJECT_FILE)) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    anyhow::ensure!(metadata.is_file(), "ai.project.json precisa ser um arquivo regular");
-    let config: Documentation = serde_json::from_slice(&std::fs::read(path)?)?;
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_CONFIG_BYTES, "ai.project.json excede 1 MiB");
+    let config: Documentation = serde_json::from_slice(&bytes)?;
     config.docs_folders.into_iter().map(|folder| {
         anyhow::ensure!(
             !folder.as_os_str().is_empty()
                 && folder.components().all(|part| matches!(part, std::path::Component::Normal(_))),
             "docs_folders deve listar pastas relativas dentro do projeto"
         );
-        Ok(root.join(folder))
+        Ok(root.path().join(folder))
     }).collect()
 }
 

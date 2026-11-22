@@ -28,9 +28,7 @@ redb.workspace = true
 tempfile.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+cap-primitives = "4.0.3"
 
 [dev-dependencies]
 async-trait.workspace = true

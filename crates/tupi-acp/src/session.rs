@@ -12,7 +12,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::mpsc,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tupi_kernel::agent::{AgentCommand, AgentEvent, AgentSession, PermissionOption};
 
@@ -89,13 +89,23 @@ impl Wire {
         Ok(id)
     }
 
-    async fn setup_request(&mut self, method: &str, params: Value) -> Result<Value, AcpError> {
+    async fn setup_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        notices: &mut Vec<(String, AgentEvent)>,
+    ) -> Result<Value, AcpError> {
         let id = self.request(method, params).await?;
         loop {
             let message = self.read().await?;
             if let Some(method) = message["method"].as_str() {
                 if let Some(id) = message.get("id") {
                     self.unavailable(method, id.clone()).await?;
+                } else if method == "session/update"
+                    && let Some((id, event)) = parse_notice(&message["params"])
+                    && notices.len() < 32
+                {
+                    notices.push((id.to_owned(), event));
                 }
             } else if message["id"] == id {
                 return reply(&message).cloned();
@@ -169,6 +179,7 @@ pub async fn open(spec: ProcessSpec, cwd: &Path, docs: McpStdio) -> Result<Agent
         output: BufReader::new(child.stdout.take().expect("stdout configurado")).lines(),
         next_id: 1,
     };
+    let mut early_notices = Vec::new();
     let session = timeout(START_LIMIT, async {
         let initialized = wire
             .setup_request(
@@ -176,6 +187,7 @@ pub async fn open(spec: ProcessSpec, cwd: &Path, docs: McpStdio) -> Result<Agent
                 json!({
                     "protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}}}
                 }),
+                &mut early_notices,
             )
             .await?;
         if initialized["protocolVersion"] != 1 {
@@ -186,7 +198,7 @@ pub async fn open(spec: ProcessSpec, cwd: &Path, docs: McpStdio) -> Result<Agent
         let created = wire.setup_request("session/new", json!({
             "cwd": cwd_text,
             "mcpServers": [{"name": "tupi-docs", "command": mcp_path, "args": mcp_args, "env": []}]
-        })).await?;
+        }), &mut early_notices).await?;
         created["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -204,11 +216,17 @@ pub async fn open(spec: ProcessSpec, cwd: &Path, docs: McpStdio) -> Result<Agent
     };
     let (commands, input) = mpsc::channel(32);
     let (output, events) = mpsc::channel(128);
+    for (session_id, event) in early_notices {
+        if session_id == session {
+            let _ = output.try_send(event);
+        }
+    }
     tokio::spawn(async move {
-        if let Err(error) = interact(&mut wire, &session, input, &output).await {
+        let result = interact(&mut wire, &session, input, &output).await;
+        shutdown(wire, child).await;
+        if let Err(error) = result {
             let _ = output.send(AgentEvent::Failed(error.to_string())).await;
         }
-        shutdown(wire, child).await;
     });
     Ok(AgentSession { commands, events })
 }
@@ -249,6 +267,7 @@ async fn interact(
 ) -> Result<(), AcpError> {
     let mut turn = Turn::default();
     let mut permission_serial = 0;
+    let mut pending_event = None;
     loop {
         let event = tokio::select! {
             cmd = commands.recv() => match cmd {
@@ -258,13 +277,17 @@ async fn interact(
                     })).await?);
                     None
                 }
-                Some(AgentCommand::Prompt(_)) => Some(AgentEvent::Notice("já há um turno ACP em execução".into())),
+                Some(AgentCommand::Prompt(_)) => None,
                 Some(AgentCommand::Cancel) if turn.request.is_some() && turn.cancelled.is_none() => {
-                    turn.cancelled = Some(Instant::now() + CANCEL_LIMIT);
-                    turn.deny_pending(wire).await?;
-                    wire.send(json!({
-                        "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
-                    })).await?;
+                    pending_event = None;
+                    let deadline = Instant::now() + CANCEL_LIMIT;
+                    turn.cancelled = Some(deadline);
+                    timeout_at(deadline, async {
+                        turn.deny_pending(wire).await?;
+                        wire.send(json!({
+                            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
+                        })).await
+                    }).await.map_err(|_| AcpError::Timeout("cancelamento"))??;
                     None
                 }
                 Some(AgentCommand::Cancel) => None,
@@ -285,12 +308,17 @@ async fn interact(
             _ = events.closed() => return Ok(()),
             _ = async { sleep_until(turn.cancelled.expect("cancelamento armado")).await },
                 if turn.cancelled.is_some() => return Err(AcpError::Timeout("cancelamento")),
-            msg = wire.read() => handle(wire, msg?, session, &mut turn, &mut permission_serial).await?,
+            permit = events.reserve(), if pending_event.is_some() => {
+                let Ok(permit) = permit else { return Ok(()) };
+                permit.send(pending_event.take().expect("evento aguardando entrega"));
+                None
+            },
+            msg = wire.read(), if pending_event.is_none() => {
+                handle(wire, msg?, session, &mut turn, &mut permission_serial).await?
+            },
         };
-        if let Some(event) = event
-            && events.send(event).await.is_err()
-        {
-            return Ok(());
+        if event.is_some() {
+            pending_event = event;
         }
     }
 }
@@ -306,13 +334,14 @@ async fn handle(
     let active =
         params["sessionId"] == session && turn.request.is_some() && turn.cancelled.is_none();
     let event = match (msg["method"].as_str(), msg.get("id")) {
-        (Some("session/update"), None)
-            if params["sessionId"] == session && params["update"]["sessionUpdate"] == "notice" =>
-        {
-            notice(&params["update"])
+        (Some("session/update"), None) if params["update"]["sessionUpdate"] == "notice" => {
+            parse_notice(params)
+                .filter(|(id, _)| *id == session)
+                .map(|(_, event)| event)
         }
         (Some("session/update"), None) if active => update(&params["update"]),
         (Some("session/request_permission"), Some(id)) if active => {
+            let (title, has_details) = permission_description(&params["toolCall"]);
             let options = params["options"]
                 .as_array()
                 .into_iter()
@@ -320,8 +349,8 @@ async fn handle(
                 .filter_map(|opt| {
                     let kind = opt["kind"].as_str()?;
                     let reject = match kind {
-                        "reject_once" | "reject_always" => true,
-                        "allow_once" | "allow_always" => false,
+                        "reject_once" => true,
+                        "allow_once" if has_details => false,
                         _ => return None,
                     };
                     let id = opt["optionId"].as_str()?.to_owned();
@@ -342,16 +371,6 @@ async fn handle(
                     options: options.iter().map(|option| option.id.clone()).collect(),
                 },
             );
-            let call = &params["toolCall"];
-            let mut title = call["title"]
-                .as_str()
-                .unwrap_or("Operação do agente")
-                .to_owned();
-            for location in call["locations"].as_array().into_iter().flatten() {
-                if let Some(path) = location["path"].as_str() {
-                    title.push_str(&format!("\n{path}"));
-                }
-            }
             Some(AgentEvent::Permission {
                 request_id,
                 title,
@@ -381,7 +400,46 @@ async fn handle(
     Ok(event)
 }
 
-fn notice(update: &Value) -> Option<AgentEvent> {
+fn permission_description(call: &Value) -> (String, bool) {
+    let mut description = call["title"]
+        .as_str()
+        .unwrap_or("Operação do agente")
+        .to_owned();
+    let kind = call["kind"].as_str();
+    if let Some(kind) = kind {
+        description.push_str(&format!("\nTipo: {kind}"));
+    }
+    let mut has_details = false;
+    for (key, label) in [
+        ("locations", "Locais"),
+        ("rawInput", "Argumentos"),
+        ("content", "Conteúdo"),
+    ] {
+        let value = &call[key];
+        if value.is_null()
+            || value.as_array().is_some_and(Vec::is_empty)
+            || value.as_object().is_some_and(serde_json::Map::is_empty)
+            || value.as_str().is_some_and(|value| value.trim().is_empty())
+        {
+            continue;
+        }
+        if let Ok(formatted) = serde_json::to_string_pretty(value) {
+            has_details |= key != "locations" || matches!(kind, Some("read" | "search"));
+            description.push_str(&format!("\n{label}:\n{formatted}"));
+        }
+    }
+    if !has_details {
+        description.push_str("\nO agente não enviou detalhes suficientes para aprovar.");
+    }
+    (description, has_details)
+}
+
+fn parse_notice(params: &Value) -> Option<(&str, AgentEvent)> {
+    let update = &params["update"];
+    if update["sessionUpdate"] != "notice" {
+        return None;
+    }
+    let session = params["sessionId"].as_str()?;
     let title = update["title"].as_str().filter(|title| !title.is_empty())?;
     let text = match update["description"]
         .as_str()
@@ -390,7 +448,7 @@ fn notice(update: &Value) -> Option<AgentEvent> {
         Some(description) => format!("{title} — {description}"),
         None => title.to_owned(),
     };
-    Some(AgentEvent::Notice(text))
+    Some((session, AgentEvent::Notice(text)))
 }
 
 fn update(update: &Value) -> Option<AgentEvent> {

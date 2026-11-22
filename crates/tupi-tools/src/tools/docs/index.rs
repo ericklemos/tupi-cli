@@ -6,6 +6,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use cap_primitives::ambient_authority;
+use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, open_ambient_dir, open_dir_nofollow};
 use ignore::WalkBuilder;
 use tupi_kernel::ToolError;
 use tupi_kernel::embed::Embedder;
@@ -17,51 +19,59 @@ use super::chunk::{ChunkSpec, chunk_text};
 use super::store::{self, ChunkMeta, FileEntry, Index, Skipped};
 use super::terms::terms;
 
-#[cfg(unix)]
-fn open_scoped(root: &Path, relative: &Path, directory: bool) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    let base = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut descriptor = open(root, base | OFlags::DIRECTORY, Mode::empty())?;
-    let mut parts = relative.components().peekable();
-    while let Some(part) = parts.next() {
-        let Component::Normal(name) = part else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "caminho fora do acervo",
-            ));
-        };
-        let flags = if directory || parts.peek().is_some() {
-            base | OFlags::DIRECTORY
-        } else {
-            base
-        };
-        descriptor = openat(&descriptor, name, flags, Mode::empty())?;
-    }
-    Ok(descriptor.into())
+/// A raiz escolhida no startup do MCP não pode ser redirecionada por renomeações.
+pub struct ScopedDocsRoot {
+    path: PathBuf,
+    descriptor: File,
 }
 
-#[cfg(not(unix))]
-fn open_scoped(root: &Path, relative: &Path, directory: bool) -> io::Result<File> {
-    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "caminho fora do acervo");
-    let mut path = root.to_path_buf();
-    for part in relative.components() {
-        let Component::Normal(name) = part else {
-            return Err(denied());
-        };
-        path.push(name);
-        if std::fs::symlink_metadata(&path)?.is_symlink() {
-            return Err(denied());
+impl ScopedDocsRoot {
+    pub fn open_root(path: &Path) -> io::Result<Self> {
+        let descriptor = open_ambient_dir(path, ambient_authority())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            descriptor,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn open_regular(&self, relative: &Path) -> io::Result<File> {
+        let file = self.open_relative(relative, false)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "não é um arquivo regular",
+            ));
         }
+        Ok(file)
     }
-    let resolved = path.canonicalize()?;
-    if !resolved.starts_with(root) {
-        return Err(denied());
+
+    fn open_relative(&self, relative: &Path, directory: bool) -> io::Result<File> {
+        let mut descriptor = self.descriptor.try_clone()?;
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "caminho fora do acervo",
+                ));
+            };
+            let name = Path::new(name);
+            descriptor = if directory || parts.peek().is_some() {
+                open_dir_nofollow(&descriptor, name)?
+            } else {
+                let mut opts = OpenOptions::new();
+                opts.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
+                #[cfg(unix)]
+                opts._cap_fs_ext_nonblock(true);
+                open(&descriptor, name, &opts)?
+            };
+        }
+        Ok(descriptor)
     }
-    if directory && !resolved.is_dir() {
-        return Err(denied());
-    }
-    File::open(resolved)
 }
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -94,6 +104,7 @@ pub struct DocsIndex {
     root_dir: PathBuf,
     folders: Vec<PathBuf>,
     persistent: bool,
+    scoped_root: Option<ScopedDocsRoot>,
     state: Mutex<State>,
 }
 
@@ -110,6 +121,7 @@ impl DocsIndex {
             root_dir,
             folders,
             persistent: true,
+            scoped_root: None,
             state: Mutex::new(State {
                 index: Index::empty(Vec::new()),
                 vectors: HashMap::new(),
@@ -119,31 +131,25 @@ impl DocsIndex {
         }
     }
 
-    pub(super) fn in_memory(mut self) -> Self {
+    pub(super) fn in_memory(mut self, root: ScopedDocsRoot) -> Self {
         self.persistent = false;
+        self.scoped_root = Some(root);
         self
     }
 
     fn corpus_file(&self, relative: &str) -> io::Result<File> {
         let relative = Path::new(relative);
         let path = self.root_dir.join(relative);
-        if self.persistent {
+        let Some(root) = &self.scoped_root else {
             return File::open(path);
-        }
+        };
         if !self.folders.iter().any(|folder| path.starts_with(folder)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "fora do acervo",
             ));
         }
-        let file = open_scoped(&self.root_dir, relative, false)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "não é um arquivo regular",
-            ));
-        }
-        Ok(file)
+        root.open_regular(relative)
     }
 
     fn read_corpus(&self, relative: &str) -> io::Result<Vec<u8>> {
@@ -224,13 +230,13 @@ impl DocsIndex {
         let mut total_bytes = 0u64;
 
         for folder in &self.folders {
-            let usable = if self.persistent {
-                folder.exists()
-            } else {
+            let usable = if let Some(root) = &self.scoped_root {
                 folder
                     .strip_prefix(&self.root_dir)
                     .ok()
-                    .is_some_and(|relative| open_scoped(&self.root_dir, relative, true).is_ok())
+                    .is_some_and(|relative| root.open_relative(relative, true).is_ok())
+            } else {
+                folder.exists()
             };
             if !usable {
                 skipped.push(Skipped {

@@ -21,6 +21,8 @@ use crate::support::store::ResponseStore;
 
 use self::index::DocsIndex;
 
+pub use index::ScopedDocsRoot;
+
 /// Tool de consulta à documentação declarada no projeto.
 pub struct DocsTool {
     index: Arc<DocsIndex>,
@@ -122,9 +124,10 @@ impl DocsTool {
     }
 
     /// Consulta MCP sem cache em disco nem deduplicação do histórico do agente.
-    pub fn mcp_read_only(root_dir: PathBuf, folders: Vec<PathBuf>) -> Self {
+    pub fn mcp_read_only(root: ScopedDocsRoot, folders: Vec<PathBuf>) -> Self {
+        let root_dir = root.path().to_path_buf();
         Self {
-            index: Arc::new(DocsIndex::new(root_dir.clone(), folders.clone()).in_memory()),
+            index: Arc::new(DocsIndex::new(root_dir.clone(), folders.clone()).in_memory(root)),
             root_dir,
             folders,
             writable: false,

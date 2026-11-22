@@ -48,7 +48,7 @@ pub use sdd::{
     InMemorySddStore, SddPlan, SddPlanStatus, SddStore, SddSubtask, SddSubtaskStatus, SddTask,
     SddTaskStatus, SddTool,
 };
-pub use tools::docs::{DocsRefresh, DocsTool, DocsWrite};
+pub use tools::docs::{DocsRefresh, DocsTool, DocsWrite, ScopedDocsRoot};
 
 pub use agent_tools::{AgentToolsOptions, register_agent};
 #[derive(Clone)]

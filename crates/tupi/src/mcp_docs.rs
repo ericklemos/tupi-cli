@@ -5,15 +5,16 @@ use std::{
 
 use serde_json::{Value, json};
 use tupi_kernel::Tool;
-use tupi_tools::DocsTool;
+use tupi_tools::{DocsTool, ScopedDocsRoot};
 
 const CURRENT_PROTOCOL: &str = "2025-11-25";
 const ACTIONS: [&str; 3] = ["map", "query", "read"];
 
 pub fn serve(root: &Path, input: impl BufRead, mut output: impl Write) -> anyhow::Result<()> {
-    let folders = crate::project_config::read_docs_folders(root)?;
+    let root = ScopedDocsRoot::open_root(root)?;
+    let folders = crate::project_config::read_docs_folders(&root)?;
     let empty = folders.is_empty();
-    let tool = DocsTool::mcp_read_only(root.to_path_buf(), folders);
+    let tool = DocsTool::mcp_read_only(root, folders);
     let mut ready = false;
     for line in input.lines() {
         let line = line?;

@@ -8,13 +8,14 @@ use crossterm::event::{
 use futures_util::StreamExt;
 use ratatui::{
     layout::Rect,
-    widgets::{Block, Clear, Paragraph, Wrap},
+    text::Line,
+    widgets::{Block, Clear, Paragraph},
 };
 use tokio::task::JoinHandle;
 use tupi_kernel::agent::{AgentCommand, AgentEvent, AgentSession, PermissionOption};
 
 use crate::{
-    run::{draw, scroll_down, scroll_up},
+    run::{draw, scroll_down, scroll_up, wrap_input},
     state::{ChatEntry, ChatState, Status},
     terminal::TerminalGuard,
 };
@@ -22,7 +23,8 @@ use crate::{
 #[async_trait::async_trait]
 pub trait AgentBackend: Send + Sync {
     fn available(&self) -> Vec<String>;
-    async fn open(&self, id: &str, remember: bool) -> Result<AgentSession, String>;
+    async fn open(&self, id: &str) -> Result<AgentSession, String>;
+    fn remember(&self, id: &str) -> Result<(), String>;
 }
 
 pub fn parse_acp_command(input: &str) -> Option<Result<Option<&str>, &'static str>> {
@@ -62,6 +64,11 @@ struct Permission {
     title: String,
     options: Vec<PermissionOption>,
     selection: Option<usize>,
+    offset: usize,
+    body_width: u16,
+    page_rows: usize,
+    seen_through: usize,
+    visible_choices: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -70,9 +77,10 @@ struct Ui {
     active: Option<(String, AgentSession)>,
     opening: Option<JoinHandle<Opened>>,
     permissions: VecDeque<Permission>,
+    cancelling: bool,
 }
 
-type Opened = (String, Result<AgentSession, String>);
+type Opened = (String, Result<AgentSession, String>, bool);
 
 impl Ui {
     fn active_id(&self) -> Option<&str> {
@@ -90,9 +98,20 @@ impl Ui {
         }
         self.chat.notice = Some(format!("Abrindo ACP: {id}…"));
         self.opening = Some(tokio::spawn(async move {
-            let result = backend.open(&id, remember).await;
-            (id, result)
+            let result = backend.open(&id).await;
+            (id, result, remember)
         }));
+    }
+
+    fn accept_open(&mut self, backend: &dyn AgentBackend, (id, result, remember): Opened) {
+        let accepted = result.is_ok();
+        self.finish_open(id.clone(), result);
+        if accepted
+            && remember
+            && let Err(error) = backend.remember(&id)
+        {
+            self.chat.notice = Some(format!("ACP ativo: {id}\n{error}"));
+        }
     }
 
     fn finish_open(&mut self, id: String, result: Result<AgentSession, String>) {
@@ -143,6 +162,7 @@ impl Ui {
 
     fn event(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::Text(_) | AgentEvent::Tool { .. } if self.cancelling => {}
             AgentEvent::Text(text) => self.chat.append_token(&display_text(&text)),
             AgentEvent::Thought(_) => {}
             AgentEvent::Tool { id, title, status } => {
@@ -170,7 +190,7 @@ impl Ui {
                 title,
                 options,
             } => {
-                if options.is_empty() {
+                if options.is_empty() || self.cancelling {
                     self.send(AgentCommand::Permission {
                         request_id,
                         option_id: None,
@@ -181,6 +201,11 @@ impl Ui {
                         title: display_text(&title),
                         options,
                         selection: None,
+                        offset: 0,
+                        body_width: 0,
+                        page_rows: 0,
+                        seen_through: 0,
+                        visible_choices: Vec::new(),
                     });
                 }
             }
@@ -202,6 +227,7 @@ impl Ui {
     }
 
     fn clear_turn(&mut self) {
+        self.cancelling = false;
         self.chat.finish_assistant();
         self.permissions.clear();
         for entry in &mut self.chat.lines {
@@ -259,29 +285,37 @@ impl Ui {
             return;
         };
         let selection = match key {
-            KeyCode::Down => {
-                permission.selection = Some(
-                    permission
+            KeyCode::Down | KeyCode::Up => {
+                let choices = &permission.visible_choices;
+                if !choices.is_empty() {
+                    let last = choices.len() - 1;
+                    let previous = permission
                         .selection
-                        .map_or(0, |index| (index + 1) % permission.options.len()),
-                );
+                        .and_then(|id| choices.iter().position(|&x| x == id));
+                    let next = if key == KeyCode::Down {
+                        previous.map_or(0, |index| if index == last { 0 } else { index + 1 })
+                    } else {
+                        previous.map_or(last, |index| index.checked_sub(1).unwrap_or(last))
+                    };
+                    permission.selection = Some(choices[next]);
+                }
                 return;
             }
-            KeyCode::Up => {
-                let len = permission.options.len();
-                permission.selection = Some(
-                    permission
-                        .selection
-                        .map_or(len - 1, |index| (index + len - 1) % len),
-                );
+            KeyCode::PageDown | KeyCode::PageUp => {
+                permission.offset = if key == KeyCode::PageDown {
+                    permission.offset.saturating_add(permission.page_rows)
+                } else {
+                    permission.offset.saturating_sub(permission.page_rows)
+                };
+                permission.selection = None;
                 return;
             }
             KeyCode::Enter => match permission.selection {
-                Some(index) => permission
+                Some(index) if permission.visible_choices.contains(&index) => permission
                     .options
                     .get(index)
                     .map(|option| option.id.clone()),
-                None => return,
+                _ => return,
             },
             KeyCode::Esc => permission
                 .options
@@ -334,9 +368,13 @@ async fn next_agent(active: &mut Option<(String, AgentSession)>) -> Option<Agent
 
 async fn next_open(opening: &mut Option<JoinHandle<Opened>>) -> Opened {
     match opening {
-        Some(open) => open
-            .await
-            .unwrap_or_else(|_| ("agente".into(), Err("falha interna na abertura".into()))),
+        Some(open) => open.await.unwrap_or_else(|_| {
+            (
+                "agente".into(),
+                Err("falha interna na abertura".into()),
+                false,
+            )
+        }),
         None => pending().await,
     }
 }
@@ -366,7 +404,7 @@ pub async fn run(
     loop {
         terminal.draw(|frame| {
             draw(frame, &ui.chat, ui.active_id().unwrap_or(""), "");
-            if let Some(permission) = ui.permissions.front() {
+            if let Some(permission) = ui.permissions.front_mut() {
                 draw_permission(frame, permission);
             }
         })?;
@@ -389,7 +427,7 @@ pub async fn run(
             },
             opened = next_open(&mut ui.opening) => {
                 ui.opening = None;
-                ui.finish_open(opened.0, opened.1);
+                ui.accept_open(backend.as_ref(), opened);
                 if !notices.is_empty() && ui.active.is_some() {
                     let status = ui.chat.notice.take().unwrap_or_default();
                     let warnings = std::mem::take(&mut notices);
@@ -429,7 +467,9 @@ fn handle_key(ui: &mut Ui, backend: &Arc<dyn AgentBackend>, key: KeyEvent) -> bo
     }
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) if ui.chat.status == Status::Streaming => {
-            ui.send(AgentCommand::Cancel);
+            if ui.send(AgentCommand::Cancel) {
+                ui.cancelling = true;
+            }
         }
         (KeyCode::Esc, _) if ui.opening.is_some() => {
             if let Some(opening) = ui.opening.take() {
@@ -478,7 +518,7 @@ fn handle_key(ui: &mut Ui, backend: &Arc<dyn AgentBackend>, key: KeyEvent) -> bo
     true
 }
 
-fn draw_permission(frame: &mut ratatui::Frame<'_>, permission: &Permission) {
+fn draw_permission(frame: &mut ratatui::Frame<'_>, permission: &mut Permission) {
     let area = frame.area();
     let width = area.width.min(90);
     let height = area.height.min(16);
@@ -488,7 +528,23 @@ fn draw_permission(frame: &mut ratatui::Frame<'_>, permission: &Permission) {
         width,
         height,
     );
-    let mut choices = String::from("↑/↓ selecionam · Enter confirma · Esc recusa\n");
+    let body_width = width.saturating_sub(2);
+    let page_rows = height.saturating_sub(3) as usize;
+    if permission.body_width != body_width {
+        permission.offset = 0;
+        permission.seen_through = 0;
+        permission.selection = None;
+        permission.body_width = body_width;
+    }
+    permission.page_rows = page_rows;
+    let mut rows = permission
+        .title
+        .lines()
+        .flat_map(|line| wrap_input(line, body_width.max(1) as usize))
+        .collect::<Vec<_>>();
+    let details_end = rows.len();
+    rows.push(String::new());
+    let mut choices = Vec::new();
     for (index, option) in permission.options.iter().enumerate() {
         let marker = if permission.selection == Some(index) {
             "›"
@@ -496,14 +552,40 @@ fn draw_permission(frame: &mut ratatui::Frame<'_>, permission: &Permission) {
             " "
         };
         let label = display_text(&option.label).replace('\n', " ");
-        choices.push_str(&format!("{marker} {label}\n"));
+        let start = rows.len();
+        rows.extend(wrap_input(
+            &format!("{marker} {label}"),
+            body_width.max(1) as usize,
+        ));
+        choices.push(start..rows.len());
     }
-    choices.push('\n');
-    choices.push_str(&permission.title);
+    let start = permission.offset.min(rows.len().saturating_sub(page_rows));
+    let end = start.saturating_add(page_rows).min(rows.len());
+    permission.offset = start;
+    if start <= permission.seen_through && body_width >= 3 {
+        permission.seen_through = permission.seen_through.max(end);
+    }
+    permission.visible_choices = if permission.seen_through >= details_end {
+        choices
+            .iter()
+            .enumerate()
+            .filter(|(_, range)| range.start >= start && range.end <= end)
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let hint = if permission.visible_choices.is_empty() {
+        "PgUp/PgDn revisam · Esc recusa"
+    } else {
+        "↑/↓ escolhem · Enter confirma · Esc recusa"
+    };
+    let content = std::iter::once(Line::from(hint))
+        .chain(rows[start..end].iter().map(|row| Line::from(row.as_str())))
+        .collect::<Vec<_>>();
     frame.render_widget(Clear, rect);
     frame.render_widget(
-        Paragraph::new(choices)
-            .wrap(Wrap { trim: false })
+        Paragraph::new(content)
             .block(Block::bordered().title(" Permissão solicitada pelo agente ACP ")),
         rect,
     );
@@ -512,6 +594,94 @@ fn draw_permission(frame: &mut ratatui::Frame<'_>, permission: &Permission) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn permission_requires_visible_details_and_an_explicit_choice() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(48, 9)).unwrap();
+        let mut ui = Ui::default();
+        let (agent, mut wire) = session();
+        ui.finish_open("opencode".into(), Ok(agent));
+        ui.event(AgentEvent::Permission {
+            request_id: 1,
+            title: (0..26)
+                .map(|i| format!("Detalhe {i}: arquivo de teste\n"))
+                .collect(),
+            options: vec![
+                PermissionOption {
+                    id: "allow".into(),
+                    label: "Uma vez".into(),
+                    reject: false,
+                },
+                PermissionOption {
+                    id: "reject".into(),
+                    label: "Recusar".into(),
+                    reject: true,
+                },
+            ],
+        });
+        let draw = |term: &mut Terminal<TestBackend>, ui: &mut Ui| {
+            term.draw(|frame| draw_permission(frame, ui.permissions.front_mut().unwrap()))
+                .unwrap();
+        };
+        draw(&mut terminal, &mut ui);
+        ui.permission_key(KeyCode::Down);
+        ui.permission_key(KeyCode::Enter);
+        assert!(
+            wire.try_recv().is_err(),
+            "a operação ainda não estava toda visível"
+        );
+        for _ in 0..10 {
+            ui.permission_key(KeyCode::PageDown);
+            draw(&mut terminal, &mut ui);
+        }
+        ui.permission_key(KeyCode::Down);
+        ui.permission_key(KeyCode::Enter);
+        assert_eq!(
+            wire.try_recv(),
+            Ok(AgentCommand::Permission {
+                request_id: 1,
+                option_id: Some("allow".into())
+            })
+        );
+    }
+
+    struct RecordingBackend(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl AgentBackend for RecordingBackend {
+        fn available(&self) -> Vec<String> {
+            vec!["codex".into()]
+        }
+        async fn open(&self, _: &str) -> Result<AgentSession, String> {
+            Ok(session().0)
+        }
+        fn remember(&self, _: &str) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_but_unaccepted_open_does_not_change_preference() {
+        let backend = Arc::new(RecordingBackend(AtomicUsize::new(0)));
+        let mut ui = Ui::default();
+        ui.begin_open(backend.clone(), "codex".into(), true);
+        let opened = ui.opening.take().unwrap().await.unwrap();
+        assert_eq!(
+            backend.0.load(Ordering::Relaxed),
+            0,
+            "a TUI ainda não aceitou esta abertura"
+        );
+        drop(opened);
+        assert_eq!(ui.active_id(), None);
+        ui.begin_open(backend.clone(), "codex".into(), true);
+        let opened = ui.opening.take().unwrap().await.unwrap();
+        ui.accept_open(backend.as_ref(), opened);
+        assert_eq!(ui.active_id(), Some("codex"));
+        assert_eq!(backend.0.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn acp_completion_matches_available_ids() {

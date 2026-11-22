@@ -161,6 +161,38 @@ fn replaced_symlink_is_never_delivered() {
     assert!(!query.to_string().contains("marcador-secreto"));
 }
 
+#[cfg(unix)]
+#[test]
+fn replacing_a_root_ancestor_does_not_retarget_the_mcp_server() {
+    let base = tempfile::tempdir().unwrap();
+    let original = base.path().join("ancestor/project");
+    std::fs::create_dir_all(original.join("manual")).unwrap();
+    std::fs::write(
+        original.join("ai.project.json"),
+        r#"{"docs_folders":["manual"]}"#,
+    )
+    .unwrap();
+    std::fs::write(original.join("manual/guia.md"), "# Guia\nlatão original\n").unwrap();
+    let mut mcp = Mcp::open(&original);
+    assert!(
+        mcp.call(json!({"action":"read","path":"manual/guia.md"}))
+            .to_string()
+            .contains("latão original")
+    );
+
+    let outside = base.path().join("outside/project/manual");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("guia.md"), "# Guia\nlatão marcador-externo\n").unwrap();
+    std::fs::rename(base.path().join("ancestor"), base.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(base.path().join("outside"), base.path().join("ancestor")).unwrap();
+    for result in [
+        mcp.call(json!({"action":"read","path":"manual/guia.md"})),
+        mcp.call(json!({"action":"query","text":"latão"})),
+    ] {
+        assert!(!result.to_string().contains("marcador-externo"));
+    }
+}
+
 #[test]
 fn no_documentation_folders_is_no_corpus() {
     let root = tempfile::tempdir().unwrap();

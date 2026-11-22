@@ -29,15 +29,24 @@ def delta(text, session="main"):
     )
 
 
-def permission():
+def permission(sparse=False):
+    tool = {
+        "toolCallId": "tool", "title": "Escrever", "kind": "edit",
+        "locations": [{"path": "/tmp/projeto/arquivo.md"}],
+    }
+    if not sparse:
+        tool["rawInput"] = {"command": "comando de exemplo"}
+        tool["content"] = [{"type": "diff", "path": "/tmp/projeto/arquivo.md", "newText": "novo conteúdo"}]
     send(
         {
             "id": "approval",
             "method": "session/request_permission",
             "params": {
                 "sessionId": "main",
-                "toolCall": {"toolCallId": "tool", "title": "Escrever"},
+                "toolCall": tool,
                 "options": [
+                    {"optionId": "no-forever", "name": "Negar sempre", "kind": "reject_always"},
+                    {"optionId": "yes-forever", "name": "Permitir sempre", "kind": "allow_always"},
                     {"optionId": "yes", "name": "Uma vez", "kind": "allow_once"},
                     {"optionId": "no", "name": "Negar", "kind": "reject_once"},
                 ],
@@ -46,7 +55,8 @@ def permission():
     )
 
 
-mode, cwd = sys.argv[1:]
+mode, cwd, *rest = sys.argv[1:]
+marker = rest[0] if rest else None
 init = receive()
 assert init["method"] == "initialize" and init["params"]["protocolVersion"] == 1
 result(init, {"protocolVersion": 42 if mode == "version" else 1})
@@ -62,16 +72,20 @@ assert create["params"]["mcpServers"] == [
 if mode == "auth":
     send({"id": create["id"], "error": {"code": -32000, "message": "private-fixture"}})
     sys.exit()
-result(create, {"sessionId": "main"})
-if mode == "notice":
+if mode in ("notice", "setup-notice"):
     assert init["params"]["clientCapabilities"]["session"]["notices"] == {}
-    send({
+    notice_message = {
         "method": "session/update",
         "params": {"sessionId": "main", "update": {
             "sessionUpdate": "notice", "severity": "warning",
             "title": "tupi-docs indisponível", "description": "A sessão continua.",
         }},
-    })
+    }
+    if mode == "setup-notice":
+        send(notice_message)
+result(create, {"sessionId": "main"})
+if mode == "notice":
+    send(notice_message)
 
 first = receive()
 assert first["method"] == "session/prompt"
@@ -81,8 +95,20 @@ assert first["params"] == {
 }
 if mode == "eof":
     sys.exit()
-if mode in ("permission", "cancel-permission"):
-    permission()
+if mode == "flood":
+    for _ in range(160):
+        delta("flood")
+    with open(marker, "w") as file:
+        file.write("ready")
+    cancel = receive()
+    assert cancel["method"] == "session/cancel"
+    with open(marker, "w") as file:
+        file.write("cancelled")
+    result(first, {"stopReason": "cancelled"})
+    sys.stdin.read()
+    sys.exit()
+if mode in ("permission", "cancel-permission", "sparse-permission"):
+    permission(mode == "sparse-permission")
     selected = receive()
     if mode == "permission":
         assert selected == {
@@ -90,6 +116,8 @@ if mode in ("permission", "cancel-permission"):
             "id": "approval",
             "result": {"outcome": {"outcome": "selected", "optionId": "yes"}},
         }
+    elif mode == "sparse-permission":
+        assert selected["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
     else:
         assert selected["id"] == "approval"
         assert selected["result"]["outcome"] == {"outcome": "cancelled"}
