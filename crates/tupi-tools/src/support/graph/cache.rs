@@ -229,12 +229,12 @@ mod tests {
             "from": "a.rs",
             "to": "a.rs"
         }));
-        assert_eq!(move_paths.len(), 2);
+        assert_eq!(move_paths, vec![std::path::PathBuf::from("a.rs")]);
 
         let patch_paths = repairing.paths(&serde_json::json!({
             "patch": "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-pub fn alpha() {}\n+pub fn alpha() {}\n"
         }));
-        assert_eq!(patch_paths, vec![dir.path().join("a.rs")]);
+        assert_eq!(patch_paths, vec![std::path::PathBuf::from("a.rs")]);
         assert!(Arc::ptr_eq(&first, &cache.get()));
     }
 }

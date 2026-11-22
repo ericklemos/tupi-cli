@@ -2078,7 +2078,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_chat_sends_interleaved_thinking_beta_and_output_floor_for_claude() {
+    async fn stream_chat_uses_the_claude_output_floor_without_a_beta_header() {
         let sse = concat!(
             "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}}\n\n",
             "data: [DONE]\n\n"
@@ -2100,13 +2100,7 @@ mod tests {
             item.unwrap();
         }
         let seen = server.await.unwrap();
-        assert!(
-            seen[0]
-                .to_ascii_lowercase()
-                .contains("anthropic-beta: interleaved-thinking-2025-05-14"),
-            "header anthropic-beta ausente no request Claude: {}",
-            seen[0]
-        );
+        assert!(!seen[0].to_ascii_lowercase().contains("anthropic-beta"));
         assert!(
             seen[0].contains("\"maxOutputTokens\":64000"),
             "maxOutputTokens deveria subir ao piso para Claude: {}",

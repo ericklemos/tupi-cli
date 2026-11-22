@@ -344,7 +344,7 @@ fn symbol_and_old_together_are_refused_as_alternatives() {
         ToolError::InvalidArguments(message) => message,
         other => panic!("esperava InvalidArguments, veio {other:?}"),
     };
-    assert!(message.contains("alternativas"), "{message}");
+    assert!(message.contains("exclusivas"), "{message}");
     assert!(
         message.contains("`symbol`") && message.contains("`old`"),
         "{message}"
@@ -355,7 +355,7 @@ fn symbol_and_old_together_are_refused_as_alternatives() {
 fn a_signature_can_rename_the_symbol() {
     let dir = fixture();
     let mut request = params(&dir, "verify", "{\n    1\n}");
-    request.signature = Some("fn check".into());
+    request.signature = Some("fn check()".into());
 
     tool_for(dir.path()).edit(request).unwrap();
 

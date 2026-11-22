@@ -149,8 +149,8 @@ fn observed_scale(estimated: usize, charged: u64) -> Option<u64> {
     if estimated == 0 || charged == 0 {
         return None;
     }
-    let scale = (charged as u128 * SCALE_ONE as u128 / estimated as u128) as u64;
-    Some(scale.clamp(SCALE_MIN, SCALE_MAX))
+    let scale = estimated as u128 * SCALE_ONE as u128 / charged as u128;
+    Some(scale.clamp(SCALE_MIN as u128, SCALE_MAX as u128) as u64)
 }
 
 /// Escala em vigor dentro do turno: só desce.
@@ -180,13 +180,13 @@ fn next_scale_at_turn_boundary(current: u64) -> u64 {
 }
 
 fn scaled_budget(budget: usize, scale: u64) -> usize {
-    ((budget as u128 * SCALE_ONE as u128) / scale.max(1) as u128) as usize
+    ((budget as u128 * scale as u128) / SCALE_ONE as u128).min(usize::MAX as u128) as usize
 }
 
 /// Converte a estimativa em unidades do histórico para tokens reais, usando
-/// a escala observada (`real / estimado`).
+/// a escala observada (`estimado / real`).
 fn scaled_estimate(estimate: usize, scale: u64) -> usize {
-    ((estimate as u128 * scale as u128) / SCALE_ONE as u128) as usize
+    ((estimate as u128 * SCALE_ONE as u128) / scale.max(1) as u128).min(usize::MAX as u128) as usize
 }
 
 /// Piso fixo de um passo: o que sai no request mesmo quando o histórico cabe
@@ -3387,8 +3387,8 @@ mod budget_tests {
     use super::*;
 
     #[test]
-    fn the_observed_scale_doubles_when_the_provider_charges_double() {
-        assert_eq!(observed_scale(1_000, 2_000), Some(SCALE_ONE * 2));
+    fn the_observed_scale_halves_when_the_provider_charges_double() {
+        assert_eq!(observed_scale(1_000, 2_000), Some(SCALE_ONE / 2));
     }
 
     #[test]
@@ -3399,19 +3399,19 @@ mod budget_tests {
 
     #[test]
     fn the_observed_scale_is_bounded() {
-        assert_eq!(observed_scale(1_000, 100_000), Some(SCALE_MAX));
-        assert_eq!(observed_scale(1_000, 1), Some(SCALE_MIN));
+        assert_eq!(observed_scale(1_000, 100_000), Some(SCALE_MIN));
+        assert_eq!(observed_scale(1_000, 1), Some(SCALE_MAX));
     }
 
     #[test]
     fn a_scaled_budget_shrinks_when_the_app_underestimates() {
-        assert_eq!(scaled_budget(32_000, SCALE_ONE * 2), 16_000);
+        assert_eq!(scaled_budget(32_000, SCALE_ONE / 2), 16_000);
         assert_eq!(scaled_budget(32_000, SCALE_ONE), 32_000);
     }
 
     #[test]
     fn a_scaled_estimate_multiplies_when_the_provider_charges_more() {
-        assert_eq!(scaled_estimate(16_000, SCALE_ONE * 2), 32_000);
+        assert_eq!(scaled_estimate(16_000, SCALE_ONE / 2), 32_000);
         assert_eq!(scaled_estimate(16_000, SCALE_ONE), 16_000);
     }
 
@@ -4425,7 +4425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_runs_the_real_search_tool_end_to_end() {
+    async fn app_runs_the_real_lookup_tool_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("auth.rs"),
@@ -4438,8 +4438,8 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![calls_event(vec![tool_call(
                 "c1",
-                "search",
-                "{\"query\":\"onde o token é validado\"}",
+                "lookup",
+                r#"{"ops":[{"kind":"semantic","query":"onde o token é validado"}]}"#,
             )])],
             vec![text_event("li")],
         ]));
@@ -4474,7 +4474,7 @@ mod tests {
         assert!(
             summary
                 .as_deref()
-                .is_some_and(|value| value.contains("query=")),
+                .is_some_and(|value| value.contains("semantic")),
             "{summary:?}"
         );
         let QueryResult::History(history) = app.query(Query::History).await.unwrap() else {
@@ -4627,7 +4627,8 @@ mod tests {
     async fn cancel_during_tool_execution_closes_every_pending_call() {
         let _ = SlowTool;
         let finished = Arc::new(AtomicBool::new(false));
-        struct TrackedSlowTool(Arc<AtomicBool>);
+        let started = Arc::new(tokio::sync::Notify::new());
+        struct TrackedSlowTool(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
         impl Tool for TrackedSlowTool {
             fn effect(&self, _: &serde_json::Value) -> tupi_kernel::Effect {
                 tupi_kernel::Effect::ReadOnly
@@ -4641,9 +4642,14 @@ mod tests {
                 }
             }
             fn call(&self, _arguments: serde_json::Value) -> Result<String, ToolError> {
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                self.1.notify_one();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !tupi_kernel::is_tool_cancelled() {
+                    assert!(std::time::Instant::now() < deadline, "a tool não recebeu cancelamento");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 self.0.store(true, Ordering::SeqCst);
-                Ok("tarde".to_string())
+                Ok("cancelada".to_string())
             }
         }
 
@@ -4659,7 +4665,7 @@ mod tests {
         let app = app_with_tools(
             provider,
             bus,
-            Arc::new(TrackedSlowTool(Arc::clone(&finished))),
+            Arc::new(TrackedSlowTool(Arc::clone(&finished), Arc::clone(&started))),
         );
 
         let CommandOutcome::Started { request_id } = app
@@ -4672,16 +4678,11 @@ mod tests {
             panic!("esperava Started");
         };
 
-        // Espera a primeira tool começar e cancela enquanto ela roda.
-        loop {
-            match rx.recv().await.unwrap() {
-                Event::ToolStarted { call_id, .. } if call_id == "c1" => break,
-                Event::StreamFinished { .. } | Event::StreamFailed { .. } => {
-                    panic!("turno terminou antes do cancelamento")
-                }
-                _ => {}
-            }
-        }
+        // No lote paralelo, os eventos públicos seguem a ordem de consumo.
+        // Espere pela entrada real no worker, não pelo evento pós-prefetch.
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("nenhuma tool começou a execução");
 
         let outcome = app
             .handle(Command::CancelStream { request_id })

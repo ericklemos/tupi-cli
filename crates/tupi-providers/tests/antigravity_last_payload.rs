@@ -67,7 +67,7 @@ async fn last_payload_holds_failed_request_envelope_and_raw_error() {
     assert_eq!(stored["request"]["project"], "proj-1");
     assert_eq!(stored["request"]["requestType"], "agent");
     assert_eq!(stored["request"]["userAgent"], "antigravity");
-    assert_eq!(stored["request"]["contents"][0]["parts"][0]["text"], "oi");
+    assert_eq!(stored["request"]["request"]["contents"][0]["parts"][0]["text"], "oi");
 
     // Corpo cru do erro preservado, e decodificado quando e JSON.
     assert_eq!(stored["raw"], ERROR_BODY);

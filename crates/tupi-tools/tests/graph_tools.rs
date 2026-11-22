@@ -32,9 +32,9 @@ fn fixture(qualified: bool) -> tempfile::TempDir {
 #[test]
 fn impact_does_not_count_an_ambiguous_bare_call() {
     let dir = fixture(false);
-    let impact = tool(dir.path(), "impact_check");
+    let impact = tool(dir.path(), "graph");
     let out = impact
-        .call(serde_json::json!({"symbol_name": "new"}))
+        .call(serde_json::json!({"kind": "impact", "symbol": "new"}))
         .unwrap();
     assert!(out.contains("- chamadores: 0"), "{out}");
 }
@@ -52,9 +52,9 @@ fn context_graph_keeps_callees_per_definition() {
     )
     .unwrap();
 
-    let context = tool(dir.path(), "context_graph");
+    let context = tool(dir.path(), "lookup");
     let out = context
-        .call(serde_json::json!({"target_symbol_or_file": "A::run"}))
+        .call(serde_json::json!({"ops": [{"kind": "graph", "symbol": "A::run"}]}))
         .unwrap_or_else(|error| panic!("context_graph falhou: {error:?}"));
     assert!(out.contains("helper_a"), "{out}");
     assert!(!out.contains("helper_b"), "{out}");
@@ -63,9 +63,9 @@ fn context_graph_keeps_callees_per_definition() {
 #[test]
 fn impact_counts_a_qualified_call_once() {
     let dir = fixture(true);
-    let impact = tool(dir.path(), "impact_check");
+    let impact = tool(dir.path(), "graph");
     let out = impact
-        .call(serde_json::json!({"symbol_name": "new"}))
+        .call(serde_json::json!({"kind": "impact", "symbol": "new"}))
         .unwrap();
     let callers = out.split("#### chamadores").nth(1).unwrap_or("");
     assert!(!callers.contains("src/b/mod.rs"), "{out}");

@@ -29,7 +29,7 @@ struct SharedTool;
 impl Tool for SharedTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "s".into(),
+            name: "read".into(),
             description: String::new(),
             schema: serde_json::json!({}),
         }
@@ -63,6 +63,6 @@ fn mode_mask_filters_by_mode_and_defaults_to_execution() {
     reg.register(Arc::new(SharedTool));
 
     assert_eq!(names(&reg, AgentMode::Execution), vec!["e"]);
-    assert_eq!(names(&reg, AgentMode::Sdd), vec!["s"]);
-    assert_eq!(names(&reg, AgentMode::Docs), vec!["s"]);
+    assert_eq!(names(&reg, AgentMode::Sdd), vec!["read"]);
+    assert_eq!(names(&reg, AgentMode::Docs), vec!["read"]);
 }

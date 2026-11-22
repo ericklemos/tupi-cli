@@ -92,6 +92,6 @@ fn load_from_dirs_imports_accounts_and_never_writes_source() {
     std::fs::write(same.path().join(AntigravityAccountStore::FILE_NAME), PLUGIN_JSON).unwrap();
     let same_path = same.path().join(AntigravityAccountStore::FILE_NAME);
     let hash_before = blake3::hash(&std::fs::read(&same_path).unwrap());
-    let _ = AntigravityCredentials::load_from_dirs(same.path(), Some(same.path())).unwrap();
+    assert!(AntigravityCredentials::load_from_dirs(same.path(), Some(same.path())).is_none());
     assert_eq!(hash_before, blake3::hash(&std::fs::read(&same_path).unwrap()));
 }

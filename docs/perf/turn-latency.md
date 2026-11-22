@@ -46,16 +46,16 @@ registradas, não só o núcleo. Número medido localmente (nenhuma API),
 
 | exposição | tools | tokens de schema por passo |
 | --- | --- | --- |
-| `Exposure::Core` (11 tools) | 11 | 4.468 |
-| `Exposure::All` (29 tools, `expose_all`) | 29 | 10.613 |
-| diferença | +18 | **+6.145** |
+| `Exposure::Core` (11 tools) | 11 | 4.948 |
+| `Exposure::All` (22 tools, `expose_all`) | 22 | 9.720 |
+| diferença | +11 | **+4.772** |
 
-Leitura: `expose_all` custa 2,4× o núcleo em tokens de schema e soma 6.145
-tokens a **cada** passo — 9,6% do `budget` de 64.000 e 19,2% do `target` de
+Leitura: `expose_all` custa cerca de 2× o núcleo em tokens de schema e soma 4.772
+tokens a **cada** passo — 7,5% do `budget` de 64.000 e 14,9% do `target` de
 32.000 (`configs/context.ron`). Como `plan_context` subtrai esses tokens do
 orçamento de mensagens (`crates/tupi-app/src/app.rs:142-168`), o schema encurta
-o histórico útil antes do previsto: com `expose_all` sobram 53.387 tokens de
-mensagem em vez de 59.532.
+o histórico útil antes do previsto: com `expose_all` sobram 54.280 tokens de
+mensagem em vez de 59.052. Esses valores medem o runtime legado, não o ACP.
 
 O número é medido com o mesmo estimador do planejador
 (`tool_spec_tokens`, `crates/tupi-app/src/app.rs:170-174`, sobre
@@ -78,10 +78,11 @@ Os dois são contados no evento `ProviderResponse`
   maior que `estimate_tokens` sozinho.
 
 A diferença entre os dois é o que a correção de escala mede: `estimate_scaled`
-(`estimate_tokens` × `scale_ppm`) é o valor que se compara com `prompt_tokens`,
+(`estimate_tokens` ÷ a fração `scale_ppm / 1.000.000`) é o valor que se compara
+com `prompt_tokens`,
 e `scale_ppm` guarda a correção em vigor no passo. Para atribuir tokens de
 schema no relatório, a conta é `prompt_tokens − estimate_scaled` no passo, e o
-piso dessa diferença é o schema: 4.468 tokens no núcleo, 10.613 com
+piso dessa diferença é o schema: 4.948 tokens no núcleo, 9.720 com
 `expose_all`. Não somar `tool_tokens` com `estimate_tokens` para "prever"
 `prompt_tokens` — há também o template, que não é medido localmente.
 

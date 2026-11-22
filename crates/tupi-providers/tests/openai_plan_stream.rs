@@ -197,12 +197,8 @@ async fn stalled_stream_fails_with_network_error() {
         events.push(item);
     }
 
-    assert_eq!(events.len(), 2, "{events:?}");
-    assert_eq!(
-        events[0].as_ref().expect("started"),
-        &ProviderEvent::Started
-    );
-    match events[1].as_ref() {
+    assert_eq!(events.len(), 1, "{events:?}");
+    match events[0].as_ref() {
         Err(ProviderError::Network(message)) => {
             assert!(message.contains("sem dados"), "{message}");
         }

@@ -35,12 +35,12 @@ fn the_agent_schema_costs_tokens_on_every_step() {
 
         assert_eq!(
             tokens_of(Exposure::Core, &root),
-            (11, 4468),
+            (11, 4948),
             "núcleo (Exposure::Core) mudou: atualize docs/perf/turn-latency.md"
         );
         assert_eq!(
             tokens_of(Exposure::All, &root),
-            (29, 10613),
+            (22, 9720),
             "exposição total (Exposure::All) mudou: atualize docs/perf/turn-latency.md"
         );
     }

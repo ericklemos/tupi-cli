@@ -149,10 +149,13 @@ pub fn edit_range(
     let mut new_content = String::with_capacity(content.len() + new.len());
     new_content.push_str(&content[..begin]);
     new_content.push_str(new);
-    // `new` sem quebra final no meio do arquivo precisa da quebra, senão a última
-    // linha nova cola na primeira linha que vem depois da faixa.
-    if !new.is_empty() && !new.ends_with('\n') && finish < content.len() {
-        new_content.push('\n');
+    // Preserve o separador da faixa substituída, inclusive na última linha.
+    if !new.is_empty() && !new.ends_with('\n') {
+        if content[..finish].ends_with("\r\n") {
+            new_content.push_str("\r\n");
+        } else if finish < content.len() || content[..finish].ends_with('\n') {
+            new_content.push('\n');
+        }
     }
     new_content.push_str(&content[finish..]);
 

@@ -895,7 +895,7 @@ mod key_tests {
         let row = transcript
             .owners
             .iter()
-            .position(|owner| *owner == Some(0))
+            .position(|owner| *owner == Some(1))
             .expect("linha da primeira tool");
         let height = transcript.rows.len() as u16;
         state.view.set(Some(crate::selection::TranscriptView {
@@ -908,9 +908,9 @@ mod key_tests {
 
         // A âncora da seleção vence o fallback da última tool.
         state.selection = Some(crate::selection::Selection::new(row, 0));
-        assert_eq!(shortcut_tool(&state), Some(0));
+        assert_eq!(shortcut_tool(&state), Some(1));
         toggle_tool_detail(&mut state);
-        assert!(state.is_expanded(0));
+        assert!(state.is_expanded(1));
     }
 
     #[test]
@@ -4304,14 +4304,14 @@ mod tests {
         let mut state = ChatState::default();
         state.thinking = tupi_domain::ThinkingMode::High;
 
-        let backend = ratatui::backend::TestBackend::new(100, 1);
+        let backend = ratatui::backend::TestBackend::new(160, 1);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| draw_details(frame, &state, "modelo", "prov", frame.area()))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let row: String = (0..100).map(|x| buffer[(x, 0)].symbol()).collect();
+        let row: String = (0..160).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(row.contains("modelo"), "{row:?}");
         assert!(row.contains("effort high"), "{row:?}");
     }

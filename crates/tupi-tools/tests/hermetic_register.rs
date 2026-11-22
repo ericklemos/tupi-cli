@@ -42,5 +42,7 @@ fn hermetic_register_keeps_the_tool_catalog() {
         &mut registry,
         ToolsOptions::hermetic(state.path().to_path_buf()),
     );
-    assert!(registry.specs().len() >= 26);
+    for name in ["map", "lookup", "graph", "write", "patch", "state", "feedback"] {
+        assert!(registry.has(name), "tool ausente do catálogo hermético: {name}");
+    }
 }

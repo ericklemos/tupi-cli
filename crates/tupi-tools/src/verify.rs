@@ -138,7 +138,9 @@ pub fn verify_path(root: &Path) -> PathBuf {
 
 /// Interpreta o texto de `configs/verify.ron`.
 pub fn parse_verify(text: &str, path: &Path) -> Result<VerifyConfig, VerifyConfigError> {
-    let parsed: VerifyConfig = ron::from_str(text).map_err(|source| VerifyConfigError::Parse {
+    let options = ron::Options::default()
+        .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let parsed: VerifyConfig = options.from_str(text).map_err(|source| VerifyConfigError::Parse {
         path: path.to_path_buf(),
         source: Box::new(source),
     })?;

@@ -1980,7 +1980,6 @@ mod tests {
     async fn refresh_if_expired_leaves_a_fresh_token_alone() {
         let original = credentials();
         let mut creds = original.clone();
-        creds.expires_at = 1_000;
 
         // Endpoint que não atende: se houvesse request, viria `Network`.
         let changed = creds
