@@ -48,7 +48,7 @@ fn alloc_bench() {
     );
 
     let map = registry.get("map").expect("tool map");
-    let search = registry.get("search").expect("tool search");
+    let lookup = registry.get("lookup").expect("tool lookup");
     let mut lines: Vec<String> = Vec::new();
 
     // Primeira chamada de `map(depth="dirs")`: constrói o grafo do repositório.
@@ -77,9 +77,9 @@ fn alloc_bench() {
         let mut best = f64::MAX;
         for _ in 0..WARM_ROUNDS {
             let start = Instant::now();
-            let _ = search
-                .call(json!({"query": query, "repeat": "allow"}))
-                .expect("search");
+            let _ = lookup
+                .call(json!({"ops": [{"kind": "semantic", "query": query, "repeat": "allow"}]}))
+                .expect("lookup semantic");
             best = best.min(ms(start));
         }
         lines.push(format!("ALLOC busca_ms={best:.2} query={query:?}"));
