@@ -8,7 +8,7 @@ use serde_json::Value;
 use tupi_app::app::App;
 use tupi_domain::{Event, Role, ToolCall};
 use tupi_kernel::{
-    AgentMode, ChatRequest, Command, CommandHandler, CommandOutcome, EventBus, Provider,
+    AgentMode, ChatRequest, Command, CommandHandler, CommandOutcome, Effect, EventBus, Provider,
     ProviderError, ProviderEvent, ProviderRegistry, ProviderStream, Tool, ToolError, ToolRegistry,
     ToolSpec,
 };
@@ -69,6 +69,10 @@ impl Tool for ReadOnlyStub {
         Ok("conteudo".into())
     }
 
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::ReadOnly
+    }
+
     fn mode_mask(&self) -> tupi_kernel::ModeMask {
         tupi_kernel::ModeMask::EXECUTION.union(tupi_kernel::ModeMask::SDD)
     }
@@ -88,6 +92,10 @@ impl Tool for MutatorStub {
     fn call(&self, _: Value) -> Result<String, ToolError> {
         self.0.store(true, Ordering::SeqCst);
         Ok("edited".into())
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Opaque
     }
 }
 
@@ -121,8 +129,8 @@ impl Tool for CloseSddStub {
         Ok("ok".into())
     }
 
-    fn mutates(&self) -> bool {
-        true
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Opaque
     }
 
     fn mode_mask(&self) -> tupi_kernel::ModeMask {
@@ -460,7 +468,7 @@ async fn closing_sdd_mid_turn_trims_session_without_orphaned_tool_results_and_un
     assert!(
         !step2.messages[0]
             .content
-            .contains(tupi_app::sdd::SDD_POSTURE_PROMPT)
+            .contains(tupi_kernel::sdd_config().planning.posture)
     );
 }
 
@@ -557,8 +565,8 @@ impl Tool for ExecutingSddStub {
         Ok("ok".into())
     }
 
-    fn mutates(&self) -> bool {
-        true
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Opaque
     }
 
     fn mode_mask(&self) -> tupi_kernel::ModeMask {
@@ -690,8 +698,8 @@ impl Tool for FailedCloseSddStub {
         Ok("ok".into())
     }
 
-    fn mutates(&self) -> bool {
-        true
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Opaque
     }
 
     fn mode_mask(&self) -> tupi_kernel::ModeMask {
