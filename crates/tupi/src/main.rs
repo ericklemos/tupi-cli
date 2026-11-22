@@ -43,6 +43,7 @@ Uso: tupi [--agent codex|opencode]
 Sem argumentos, abra a TUI e use /acp para escolher um agente detectado.
   tupi install          Configura a integração com o shell.
   tupi telemetry        Exibe o relatório de telemetria local.
+  tupi feedback pull    Exporta o JSONL e limpa o log após escrever a saída.
   tupi help             Exibe esta ajuda.";
 
 #[tokio::main]
@@ -54,6 +55,20 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("install") => return install::run(&argv[2..]),
+        Some("feedback") => {
+            if !matches!(&argv[2..], [action] if action == "pull") {
+                anyhow::bail!("uso: tupi feedback pull");
+            }
+            let root = tool_root()?;
+            let log = tupi_domain::memory::feedback_path(&root);
+            if let Ok(log) = same_file::Handle::from_path(&log)
+                && same_file::Handle::stdout().context("falha ao acessar o stdout")? == log
+            {
+                anyhow::bail!("o stdout não pode apontar para o próprio log de feedback");
+            }
+            return tupi_domain::memory::pull_feedback(&root, &mut std::io::stdout().lock())
+                .context("falha ao coletar os feedbacks locais");
+        }
         Some("__mcp-docs") => {
             let [root] = &argv[2..] else {
                 anyhow::bail!("diretório de documentação ausente");

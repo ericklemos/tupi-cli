@@ -134,6 +134,18 @@ pub fn fact_id(text: &str) -> String {
 /// arquivo, então o corte joga fora o começo quando passa daqui.
 pub const FEEDBACK_MAX_BYTES: u64 = 1024 * 1024;
 
+fn lock_feedback(path: &Path) -> std::io::Result<std::fs::File> {
+    // O corte substitui o JSONL por rename; a trava precisa de um arquivo estável.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Grava uma linha em `.agents/tupi/debug/feedback.jsonl`, criando o diretório
 /// quando falta e cortando o começo do arquivo quando ele passou do teto.
 ///
@@ -144,6 +156,7 @@ pub fn append_feedback(root: &Path, feedback: &Feedback) -> std::io::Result<()> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _lock = lock_feedback(&path)?;
 
     // o corte vem antes do append: o registro novo nunca cai no recorte e o
     // arquivo volta ao teto sem reescrever a cada linha gravada
@@ -164,6 +177,32 @@ pub fn append_feedback(root: &Path, feedback: &Feedback) -> std::io::Result<()> 
         .append(true)
         .open(&path)?;
     file.write_all(line.as_bytes())
+}
+
+/// Copia o JSONL local na ordem de gravação. Só limpa o log se a saída
+/// confirmar a escrita e o flush; gravações concorrentes ficam para o próximo pull.
+pub fn pull_feedback(root: &Path, output: &mut impl Write) -> std::io::Result<()> {
+    use std::io::{self, ErrorKind};
+
+    let path = feedback_path(root);
+    let _lock = match lock_feedback(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+
+    if io::copy(&mut file, output)? != 0 {
+        output.flush()?;
+        file.set_len(0)?;
+    }
+    Ok(())
 }
 
 /// Corta o começo de `path` até sobrar a metade de `max_bytes`, preservando as
@@ -638,6 +677,101 @@ mod tests {
         assert_eq!(record.text, "sem grep");
         assert_eq!(record.id, fact_id("sem grep"));
         assert!(record.ts_ms > 0);
+    }
+
+    #[test]
+    fn feedback_pull_preserves_the_log_if_output_flush_fails() {
+        struct FailingFlush(Vec<u8>);
+        impl Write for FailingFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(debug_dir(root.path())).unwrap();
+        let path = feedback_path(root.path());
+        let log = b"{\"text\":\"atrito\"}\n";
+        std::fs::write(&path, log).unwrap();
+        let mut output = FailingFlush(Vec::new());
+
+        let error = pull_feedback(root.path(), &mut output).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(output.0, log);
+        assert_eq!(std::fs::read(&path).unwrap(), log);
+    }
+
+    #[test]
+    fn feedback_append_waits_for_pull_and_survives_for_the_next_pull() {
+        struct PausedOutput {
+            reached_flush: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl Write for PausedOutput {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.reached_flush.send(()).unwrap();
+                self.resume.recv().unwrap();
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let first = Feedback {
+            text: "primeiro".into(),
+            ..Feedback::default()
+        };
+        append_feedback(root, &first).unwrap();
+
+        std::thread::scope(|scope| {
+            let (reached_flush, flushing) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let (started, starting) = std::sync::mpsc::channel();
+            let (finished, finishing) = std::sync::mpsc::channel();
+            let pull = scope.spawn(move || {
+                pull_feedback(
+                    root,
+                    &mut PausedOutput {
+                        reached_flush,
+                        resume: paused,
+                    },
+                )
+            });
+            flushing.recv().unwrap();
+            let append = scope.spawn(move || {
+                started.send(()).unwrap();
+                let next = Feedback {
+                    text: "segundo".into(),
+                    ..Feedback::default()
+                };
+                let result = append_feedback(root, &next);
+                let _ = finished.send(());
+                result
+            });
+            starting.recv().unwrap();
+            let before_resume = finishing.recv_timeout(std::time::Duration::from_millis(100));
+            resume.send(()).unwrap();
+            pull.join().unwrap().unwrap();
+            append.join().unwrap().unwrap();
+            assert_eq!(
+                before_resume,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+        });
+
+        let mut output = Vec::new();
+        pull_feedback(root, &mut output).unwrap();
+        let remaining: Feedback = serde_json::from_slice(&output).unwrap();
+        assert_eq!(remaining.text, "segundo");
     }
 
     #[test]

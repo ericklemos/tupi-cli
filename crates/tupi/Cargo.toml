@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 tupi-acp.workspace = true
+tupi-domain.workspace = true
 tupi-kernel.workspace = true
 tupi-tui.workspace = true
 tupi-tools.workspace = true
@@ -20,6 +21,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+same-file = "1.0"
 tempfile.workspace = true
 # Alocador global opcional para medir A/B (`crates/tupi/tests/alloc_ab.rs`).
 # Fora da feature `mimalloc` o binário usa o alocador do sistema.
@@ -41,6 +43,5 @@ mimalloc = ["dep:mimalloc"]
 futures-util.workspace = true
 ron.workspace = true
 tupi-app.workspace = true
-tupi-domain.workspace = true
 tupi-infer = { workspace = true, default-features = false }
 tupi-providers.workspace = true
