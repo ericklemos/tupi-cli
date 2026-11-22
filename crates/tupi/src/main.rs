@@ -13,6 +13,7 @@ mod docs_scaffold;
 mod install;
 mod lang;
 mod local_models;
+mod mcp_docs;
 mod project_config;
 mod prompt_config;
 mod startup;
@@ -88,6 +89,14 @@ async fn main() -> anyhow::Result<()> {
     // `tupi install` responde antes de qualquer inicialização pesada: não
     // exige chave de API, não abre o redb, não baixa modelo e não sobe a TUI.
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("__mcp-docs") {
+        let [root] = &argv[2..] else {
+            anyhow::bail!("diretório de documentação ausente");
+        };
+        let root = std::path::Path::new(root);
+        anyhow::ensure!(root.is_absolute(), "diretório de documentação precisa ser absoluto");
+        return mcp_docs::serve(&root.canonicalize()?, std::io::stdin().lock(), std::io::stdout().lock());
+    }
     if argv.get(1).map(String::as_str) == Some("transcribe") {
         eprintln!(
             "o subcomando `transcribe` foi removido: o whisper.cpp trazia uma segunda cópia do ggml e conflitava com o llama.cpp no binário (docs/decisions/0012-ggml-duplicado.md)"

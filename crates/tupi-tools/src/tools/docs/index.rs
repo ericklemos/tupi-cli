@@ -1,7 +1,9 @@
 //! Índice incremental da documentação do projeto.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use ignore::WalkBuilder;
@@ -14,6 +16,53 @@ use crate::support::budget::{Section, estimate_tokens};
 use super::chunk::{ChunkSpec, chunk_text};
 use super::store::{self, ChunkMeta, FileEntry, Index, Skipped};
 use super::terms::terms;
+
+#[cfg(unix)]
+fn open_scoped(root: &Path, relative: &Path, directory: bool) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let base = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut descriptor = open(root, base | OFlags::DIRECTORY, Mode::empty())?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "caminho fora do acervo",
+            ));
+        };
+        let flags = if directory || parts.peek().is_some() {
+            base | OFlags::DIRECTORY
+        } else {
+            base
+        };
+        descriptor = openat(&descriptor, name, flags, Mode::empty())?;
+    }
+    Ok(descriptor.into())
+}
+
+#[cfg(not(unix))]
+fn open_scoped(root: &Path, relative: &Path, directory: bool) -> io::Result<File> {
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "caminho fora do acervo");
+    let mut path = root.to_path_buf();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return Err(denied());
+        };
+        path.push(name);
+        if std::fs::symlink_metadata(&path)?.is_symlink() {
+            return Err(denied());
+        }
+    }
+    let resolved = path.canonicalize()?;
+    if !resolved.starts_with(root) {
+        return Err(denied());
+    }
+    if directory && !resolved.is_dir() {
+        return Err(denied());
+    }
+    File::open(resolved)
+}
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
@@ -44,6 +93,7 @@ pub struct SummaryOutcome {
 pub struct DocsIndex {
     root_dir: PathBuf,
     folders: Vec<PathBuf>,
+    persistent: bool,
     state: Mutex<State>,
 }
 
@@ -59,6 +109,7 @@ impl DocsIndex {
         Self {
             root_dir,
             folders,
+            persistent: true,
             state: Mutex::new(State {
                 index: Index::empty(Vec::new()),
                 vectors: HashMap::new(),
@@ -66,6 +117,52 @@ impl DocsIndex {
                 pending: VecDeque::new(),
             }),
         }
+    }
+
+    pub(super) fn in_memory(mut self) -> Self {
+        self.persistent = false;
+        self
+    }
+
+    fn corpus_file(&self, relative: &str) -> io::Result<File> {
+        let relative = Path::new(relative);
+        let path = self.root_dir.join(relative);
+        if self.persistent {
+            return File::open(path);
+        }
+        if !self.folders.iter().any(|folder| path.starts_with(folder)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "fora do acervo",
+            ));
+        }
+        let file = open_scoped(&self.root_dir, relative, false)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "não é um arquivo regular",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn read_corpus(&self, relative: &str) -> io::Result<Vec<u8>> {
+        let mut result = Vec::new();
+        self.corpus_file(relative)?
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut result)?;
+        if result.len() as u64 > MAX_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "arquivo de documentação muito grande",
+            ));
+        }
+        Ok(result)
+    }
+
+    fn corpus_text(&self, relative: &str) -> io::Result<String> {
+        String::from_utf8(self.read_corpus(relative)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     fn relative_folders(&self) -> Vec<String> {
@@ -78,7 +175,7 @@ impl DocsIndex {
     pub fn refresh(&self, embedder: Option<&dyn Embedder>, max_embeds: usize) -> RefreshReport {
         let folders = self.relative_folders();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.loaded {
+        if self.persistent && !state.loaded {
             state.index = store::load_index(&self.root_dir)
                 .filter(|index| index.schema == 1 && index.folders == folders)
                 .unwrap_or_else(|| Index::empty(folders.clone()));
@@ -94,7 +191,9 @@ impl DocsIndex {
             state.loaded = true;
         }
 
-        let _ = store::ensure_gitignore(&self.root_dir);
+        if self.persistent {
+            let _ = store::ensure_gitignore(&self.root_dir);
+        }
 
         let token_limit = embedder
             .map_or(FALLBACK_MAX_TOKENS, |embedder| {
@@ -125,7 +224,15 @@ impl DocsIndex {
         let mut total_bytes = 0u64;
 
         for folder in &self.folders {
-            if !folder.exists() {
+            let usable = if self.persistent {
+                folder.exists()
+            } else {
+                folder
+                    .strip_prefix(&self.root_dir)
+                    .ok()
+                    .is_some_and(|relative| open_scoped(&self.root_dir, relative, true).is_ok())
+            };
+            if !usable {
                 skipped.push(Skipped {
                     path: relative_path(folder, &self.root_dir),
                     reason: "missing_folder".to_string(),
@@ -147,7 +254,10 @@ impl DocsIndex {
                 if relative.is_empty() || has_ignored_component(&relative) {
                     continue;
                 }
-                let Ok(metadata) = entry.metadata() else {
+                let Ok(mut file) = self.corpus_file(&relative) else {
+                    continue;
+                };
+                let Ok(metadata) = file.metadata() else {
                     continue;
                 };
                 let bytes_len = metadata.len();
@@ -181,13 +291,20 @@ impl DocsIndex {
                     });
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(path) else {
+                let mut bytes = Vec::new();
+                if file
+                    .by_ref()
+                    .take(MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                    || bytes.len() as u64 > MAX_FILE_BYTES
+                {
                     skipped.push(Skipped {
                         path: relative,
                         reason: "unreadable".to_string(),
                     });
                     continue;
-                };
+                }
                 if bytes.contains(&0) {
                     skipped.push(Skipped {
                         path: relative,
@@ -230,7 +347,9 @@ impl DocsIndex {
         let kept: HashSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
         for path in old.keys() {
             if !kept.contains(path.as_str()) {
-                let _ = store::remove_vectors(&self.root_dir, path);
+                if self.persistent {
+                    let _ = store::remove_vectors(&self.root_dir, path);
+                }
                 state.vectors.remove(path);
                 touched.push(path.clone());
             }
@@ -239,7 +358,9 @@ impl DocsIndex {
             if let Some(previous) = old.get(&file.path)
                 && previous.hash != file.hash
             {
-                let _ = store::remove_vectors(&self.root_dir, &file.path);
+                if self.persistent {
+                    let _ = store::remove_vectors(&self.root_dir, &file.path);
+                }
                 state.vectors.remove(&file.path);
             }
         }
@@ -266,7 +387,9 @@ impl DocsIndex {
         let mut embedded = 0usize;
         let mut pending_vectors = 0usize;
         let mut error = None;
-        if let Some(embedder) = embedder {
+        if self.persistent
+            && let Some(embedder) = embedder
+        {
             let model = embedder.model_id().to_string();
             let dim = embedder.dim();
             let reset = state
@@ -357,7 +480,8 @@ impl DocsIndex {
             touched,
             error,
         };
-        if (!report.touched.is_empty() || report.embedded > 0)
+        if self.persistent
+            && (!report.touched.is_empty() || report.embedded > 0)
             && let Err(save_error) = store::save_index(&self.root_dir, &state.index)
         {
             report.error = Some(save_error.to_string());
@@ -481,7 +605,8 @@ impl DocsIndex {
         if !state.index.files.iter().any(|file| file.path == path) {
             return Ok(None);
         }
-        let full = std::fs::read_to_string(self.root_dir.join(path))
+        let full = self
+            .corpus_text(path)
             .map_err(|error| ToolError::Other(error.to_string()))?;
         Ok(match (start, end) {
             (None, None) => Some(full),
@@ -629,7 +754,7 @@ impl DocsIndex {
             .iter()
             .find(|file| file.path == hit.path)?;
         let chunk = file.chunks.get(hit.chunk)?;
-        let full = std::fs::read_to_string(self.root_dir.join(&file.path)).ok()?;
+        let full = self.corpus_text(&file.path).ok()?;
         let text = store::slice_lines(&full, chunk.start, chunk.end)?;
         Some((
             file.path.clone(),

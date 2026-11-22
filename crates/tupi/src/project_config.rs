@@ -616,6 +616,31 @@ fn validate_mcp(
     Ok(())
 }
 
+/// Lê só a configuração pública do acervo; não cria defaults ou arquivos.
+pub fn read_docs_folders(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Documentation {
+        #[serde(default)]
+        docs_folders: Vec<PathBuf>,
+    }
+    let path = project_path(root);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(metadata.is_file(), "ai.project.json precisa ser um arquivo regular");
+    let config: Documentation = serde_json::from_slice(&std::fs::read(path)?)?;
+    config.docs_folders.into_iter().map(|folder| {
+        anyhow::ensure!(
+            !folder.as_os_str().is_empty()
+                && folder.components().all(|part| matches!(part, std::path::Component::Normal(_))),
+            "docs_folders deve listar pastas relativas dentro do projeto"
+        );
+        Ok(root.join(folder))
+    }).collect()
+}
+
 pub fn read_project(root: &Path) -> Result<ProjectConfig, ProjectConfigError> {
     let path = project_path(root);
     let text = std::fs::read_to_string(&path).map_err(|source| ProjectConfigError::Read {

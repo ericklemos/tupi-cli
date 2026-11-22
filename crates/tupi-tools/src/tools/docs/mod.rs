@@ -30,7 +30,7 @@ pub struct DocsTool {
     written: Arc<std::sync::Mutex<Vec<DocsWrite>>>,
     store: Arc<ResponseStore>,
     #[allow(dead_code)]
-    ledger: Arc<DeliveryLedger>,
+    ledger: Option<Arc<DeliveryLedger>>,
     embedder: Option<Arc<EmbedderSlot>>,
     generator: Option<Arc<tupi_kernel::generate::GeneratorSlot>>,
     default_budget_tokens: usize,
@@ -114,10 +114,29 @@ impl DocsTool {
             writable: false,
             written: Arc::new(std::sync::Mutex::new(Vec::new())),
             store,
-            ledger,
+            ledger: Some(ledger),
             embedder,
             generator,
             default_budget_tokens,
+        }
+    }
+
+    /// Consulta MCP sem cache em disco nem deduplicação do histórico do agente.
+    pub fn mcp_read_only(root_dir: PathBuf, folders: Vec<PathBuf>) -> Self {
+        Self {
+            index: Arc::new(DocsIndex::new(root_dir.clone(), folders.clone()).in_memory()),
+            root_dir,
+            folders,
+            writable: false,
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            store: Arc::new(ResponseStore::new(
+                std::time::Duration::from_secs(120),
+                1024 * 1024,
+            )),
+            ledger: None,
+            embedder: None,
+            generator: None,
+            default_budget_tokens: 4_000,
         }
     }
 
@@ -243,21 +262,23 @@ impl Tool for DocsTool {
                     else {
                         continue;
                     };
-                    let id = format!("chunk:{start}-{end}");
-                    let path_buf = std::path::PathBuf::from(&path);
-                    let verdict = self.ledger.check(&path_buf, &id, &file_hash, &body, start);
-                    if matches!(verdict, crate::support::ledger::Verdict::Seen(_)) {
-                        body = format!("_trecho ja entregue: {path}:{start}-{end}_\n");
-                    } else {
-                        self.ledger.record(crate::support::ledger::Delivery {
-                            tool: "docs",
-                            path: &path_buf,
-                            id: &id,
-                            file_hash,
-                            text: &body,
-                            complete: true,
-                            handle: None,
-                        });
+                    if let Some(ledger) = &self.ledger {
+                        let id = format!("chunk:{start}-{end}");
+                        let path_buf = std::path::PathBuf::from(&path);
+                        let verdict = ledger.check(&path_buf, &id, &file_hash, &body, start);
+                        if matches!(verdict, crate::support::ledger::Verdict::Seen(_)) {
+                            body = format!("_trecho ja entregue: {path}:{start}-{end}_\n");
+                        } else {
+                            ledger.record(crate::support::ledger::Delivery {
+                                tool: "docs",
+                                path: &path_buf,
+                                id: &id,
+                                file_hash,
+                                text: &body,
+                                complete: true,
+                                handle: None,
+                            });
+                        }
                     }
                     sections.push(Section {
                         heading: format!("## {path}:{start}-{end}"),
