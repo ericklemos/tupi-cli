@@ -40,7 +40,10 @@ impl Tool for DelegateBatch {
         let delegate = self.0.spec_for_mode(mode);
         ToolSpec {
             name: "delegate_batch".into(),
-            description: "Até 8 delegações em ordem; depends_on aponta IDs anteriores. Falhas bloqueiam dependentes; sem atomicidade.".into(),
+            description: format!(
+                "Até 8 delegações em ordem; depends_on aponta IDs anteriores. Todas as configurações são verificadas antes da primeira geração. Status: {}.",
+                self.0.status_description()
+            ),
             schema: json!({"type":"object", "required":["items"], "properties":{
                 "items":{"type":"array", "minItems":1, "maxItems":MAX_ITEMS, "items":{
                     "type":"object", "required":["id","request"], "properties":{
@@ -73,6 +76,9 @@ impl Tool for DelegateBatch {
                 return Err(ToolError::InvalidArguments("request deve ser objeto e dependências devem apontar itens anteriores".into()));
             }
             self.0.validate_batch_request(&item.request)?;
+            self.0.validate_batch_backend(&item.request).map_err(|error| {
+                ToolError::InvalidArguments(format!("item '{}': {error}", item.id))
+            })?;
         }
         let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
         let mut states = HashMap::new();
