@@ -118,7 +118,7 @@ fn batch_rejects_unavailable_backend_before_running_any_item() {
 }
 
 #[test]
-fn unavailable_agent_does_not_block_an_independent_agent() {
+fn unavailable_agent_blocks_the_entire_batch() {
     let root = tempfile::tempdir().unwrap();
     let delegate = Arc::new(DelegateTool::with_backends(
         root.path().into(),
@@ -138,7 +138,9 @@ fn unavailable_agent_does_not_block_an_independent_agent() {
 
 #[test]
 fn batch_preflight_prevents_generation_before_later_backend_failure() {
+    // The first request has evidence and would invoke the generator without preflight.
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("evidence.txt"), "x").unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let delegate = Arc::new(DelegateTool::with_backends(
         root.path().into(),
