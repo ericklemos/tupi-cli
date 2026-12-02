@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use serde_json::json;
-use tupi_kernel::{AgentMode, ToolRegistry};
+use tupi_kernel::{AgentMode, ToolError, ToolRegistry};
 use tupi_kernel::generate::GeneratorSlot;
 use tupi_kernel::generate::{Generator, GenerateError};
 use tupi_tools::subagents::{Agent, AgentBackend, AgentConfig, DelegateTool, coordinator_tools};
@@ -112,9 +112,8 @@ fn batch_rejects_unavailable_backend_before_running_any_item() {
         {"id":"a", "request":{"agent":"writer","brief":"primeiro"}},
         {"id":"b", "depends_on":["a"], "request":{"agent":"writer","brief":"dependente"}},
         {"id":"c", "request":{"agent":"writer","brief":"independente"}}
-    ]})).unwrap_err().to_string();
-    assert!(error.contains("item 'a'"));
-    assert!(error.contains("modelo local de writer indisponível"));
+    ]})).unwrap_err();
+    assert!(matches!(&error, ToolError::Other(message) if message.contains("item 'a'") && message.contains("modelo local de writer indisponível")));
 }
 
 #[test]
@@ -131,9 +130,8 @@ fn unavailable_agent_blocks_the_entire_batch() {
         {"id":"a", "request":{"agent":"explore","brief":"busque","terms":["algo"]}},
         {"id":"b", "depends_on":["a"], "request":{"agent":"writer","brief":"dependente"}},
         {"id":"c", "request":{"agent":"writer","brief":"independente"}}
-    ]})).unwrap_err().to_string();
-    assert!(error.contains("item 'a'"));
-    assert!(error.contains("modelo inválido"));
+    ]})).unwrap_err();
+    assert!(matches!(&error, ToolError::Other(message) if message.contains("item 'a'") && message.contains("modelo inválido")));
 }
 
 #[test]
@@ -152,8 +150,8 @@ fn batch_preflight_prevents_generation_before_later_backend_failure() {
     let error = tools.get("delegate_batch").unwrap().call(json!({"items":[
         {"id":"first", "request":{"agent":"explore","brief":"primeiro","terms":["x"]}},
         {"id":"later", "request":{"agent":"writer","brief":"depois"}}
-    ]})).unwrap_err().to_string();
-    assert!(error.contains("item 'later'"));
+    ]})).unwrap_err();
+    assert!(matches!(&error, ToolError::Other(message) if message.contains("item 'later'") && message.contains("writer indisponível")));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

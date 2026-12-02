@@ -202,6 +202,9 @@ fn batch_rejects_disallowed_model_before_writing() {
     assert!(requests.lock().unwrap().is_empty());
     for spec in tools.specs_for_mode(AgentMode::Execution) {
         assert!(spec.description.contains("explore") && spec.description.contains("writer"));
+        if spec.name == "delegate_batch" {
+            assert!(spec.description.contains("sem atomicidade"));
+        }
     }
 }
 #[test]

@@ -41,7 +41,7 @@ impl Tool for DelegateBatch {
         ToolSpec {
             name: "delegate_batch".into(),
             description: format!(
-                "Até 8 delegações em ordem; depends_on aponta IDs anteriores. Todas as configurações são verificadas antes da primeira geração. Status: {}.",
+                "Até 8 delegações em ordem; depends_on aponta IDs anteriores. Todas as configurações são verificadas antes da primeira geração. Falhas bloqueiam dependentes; sem atomicidade. Status: {}.",
                 self.0.status_description()
             ),
             schema: json!({"type":"object", "required":["items"], "properties":{
@@ -76,9 +76,7 @@ impl Tool for DelegateBatch {
                 return Err(ToolError::InvalidArguments("request deve ser objeto e dependências devem apontar itens anteriores".into()));
             }
             self.0.validate_batch_request(&item.request)?;
-            self.0.validate_batch_backend(&item.request).map_err(|error| {
-                ToolError::InvalidArguments(format!("item '{}': {error}", item.id))
-            })?;
+            self.0.validate_batch_backend(&item.request).map_err(|error| with_item_context(&item.id, error))?;
         }
         let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
         let mut states = HashMap::new();
@@ -98,5 +96,20 @@ impl Tool for DelegateBatch {
             results.push(json!({"id":item.id,"status":status,"result":result}));
         }
         Ok(json!({"items":results}).to_string())
+    }
+}
+
+fn with_item_context(item_id: &str, error: ToolError) -> ToolError {
+    let context = |message: String| format!("item '{item_id}': {message}");
+    match error {
+        ToolError::InvalidArguments(message) => ToolError::InvalidArguments(context(message)),
+        ToolError::OutsideRoot(message) => ToolError::OutsideRoot(context(message)),
+        ToolError::NotFound(message) => ToolError::NotFound(context(message)),
+        ToolError::SymbolNotFound(message) => ToolError::SymbolNotFound(context(message)),
+        ToolError::UnknownHandle(message) => ToolError::UnknownHandle(context(message)),
+        ToolError::Ambiguous(message) => ToolError::Ambiguous(context(message)),
+        ToolError::StaleHash(message) => ToolError::StaleHash(context(message)),
+        ToolError::InvalidSyntax(message) => ToolError::InvalidSyntax(context(message)),
+        ToolError::Other(message) => ToolError::Other(context(message)),
     }
 }
