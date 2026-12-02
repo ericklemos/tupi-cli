@@ -173,6 +173,41 @@ fn remote_model_not_allowed_is_not_called() {
 }
 
 #[test]
+fn batch_rejects_disallowed_model_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("documento.md");
+    fs::write(&file, "antigo").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+    let registry = ProviderRegistry::new().with_allowed_models(
+        [("test-api".into(), vec!["permitido".into()])].into_iter().collect(),
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    registry.register(Arc::new(Remote { requests: requests.clone(), reply: Reply::Text }));
+    let delegate = Arc::new(DelegateTool::with_backends(
+        root.path().into(), Arc::new(AtomicU8::new(AgentMode::Execution.as_u8())),
+        (AgentConfig::load(root.path(), Agent::Explore), AgentBackend::Remote {
+            registry, provider: "test-api".into(), model: "proibido".into(), runtime: runtime.handle().clone(),
+        }),
+        (AgentConfig::load(root.path(), Agent::Writer), AgentBackend::Local(Arc::new(GeneratorSlot::new(Arc::new(Local))))),
+    ));
+    let tools = coordinator_tools(ToolRegistry::new(), delegate);
+    let err = tools.get("delegate_batch").unwrap().call(json!({"items":[
+        {"id":"write", "request":{"agent":"writer","brief":"Substitua","path":"documento.md","apply":true,"old":"antigo"}},
+        {"id":"invalid", "request":{"agent":"explore","brief":"Busque","terms":["antigo"]}}
+    ]})).unwrap_err().to_string();
+    for expected in ["invalid", "explore", "test-api", "proibido", "permitido"] {
+        assert!(err.contains(expected), "{err}");
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), "antigo");
+    assert!(requests.lock().unwrap().is_empty());
+    for spec in tools.specs_for_mode(AgentMode::Execution) {
+        assert!(spec.description.contains("explore") && spec.description.contains("writer"));
+        if spec.name == "delegate_batch" {
+            assert!(spec.description.contains("sem atomicidade"));
+        }
+    }
+}
+#[test]
 fn remote_failure_does_not_apply_partial_output() {
     for (reply, expected_error) in [
         (Reply::PartialError, "falha de teste"),
