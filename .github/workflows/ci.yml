@@ -1,9 +1,11 @@
 name: CI
 
+# Só ao criar uma tag de versão (ou à mão): nada roda em pull request nem em push.
 on:
   push:
-    branches: [master]
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
