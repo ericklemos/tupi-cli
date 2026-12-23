@@ -144,7 +144,11 @@ impl AgentBackend {
                     agent_model_error(agent, provider, model, "provedor não registrado")
                 })?;
                 registry.ensure_model_allowed(provider, model).map_err(|error| {
-                    agent_model_error(agent, provider, model, error)
+                    let allowed = registry
+                        .allowed_models_for(provider)
+                        .map(|models| format!("; modelos permitidos: {models:?}"))
+                        .unwrap_or_default();
+                    agent_model_error(agent, provider, model, format!("{error}{allowed}"))
                 })?;
                 Ok(ResolvedBackend::Remote { provider: connected, model, runtime })
             }
@@ -305,6 +309,11 @@ impl DelegateTool {
         }
     }
 
+    pub(crate) fn validate_batch_backend(&self, arguments: &Value) -> Result<(), ToolError> {
+        let req = Request::parse(arguments.clone())?;
+        self.entry(req.agent).2.resolve(req.agent).map(|_| ())
+    }
+
     pub fn new(
         root: PathBuf,
         mode: Arc<AtomicU8>,
@@ -344,6 +353,14 @@ impl DelegateTool {
             "`writer`: somente rascunho neste modo; `apply: true` é proibido."
         });
         out
+    }
+
+    pub(crate) fn status_description(&self) -> String {
+        self.entries
+            .iter()
+            .map(|(agent, _, backend)| format!("{}: {}", agent.name(), backend.status()))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn mode(&self) -> AgentMode {
@@ -472,7 +489,14 @@ impl Tool for DelegateTool {
             schema["properties"]["apply"] = json!({"type":"boolean", "description":"Apenas writer: aplica a proposta; padrão false. Omita em explore."});
             schema["properties"]["old"] = json!({"type":"string", "description":"Apenas writer com apply=true em arquivo existente: âncora literal única. Omita em explore."});
         }
-        ToolSpec { name: DELEGATE.into(), description: "Delega exploração ou escrita ao subagente escolhido.".into(), schema }
+        ToolSpec {
+            name: DELEGATE.into(),
+            description: format!(
+                "Delega exploração ou escrita ao subagente escolhido. Status: {}.",
+                self.status_description()
+            ),
+            schema,
+        }
     }
 
     fn call(&self, arguments: Value) -> Result<String, ToolError> {

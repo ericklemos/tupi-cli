@@ -31,6 +31,10 @@ impl ProviderRegistry {
             .or_else(|| (id == "openrouter").then(|| Arc::from([])))
     }
 
+    pub fn allowed_models_for(&self, id: &str) -> Option<Vec<String>> {
+        self.allowed_models(id).map(|models| models.iter().cloned().collect())
+    }
+
     pub fn ensure_model_allowed(&self, id: &str, model: &str) -> Result<(), ProviderError> {
         match self.allowed_models(id) {
             Some(allowed) => ensure_allowed(id, model, &allowed),
